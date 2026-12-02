@@ -435,8 +435,6 @@ fn run() -> Result<()> {
     let mut clock = FixedClock::new();
     let mut camera = OrbitCamera::new(player.body.pos);
     let mut contacts: Vec<Contact> = Vec::with_capacity(64);
-    // Additive dynamic lights: the Shards and the charging ball, fireflies in the dark
-    let mut dyn_lights = dynlights::DynLights::new(ws.index);
 
     let mut minimized = false;
     let mut reset_history = true;
@@ -502,7 +500,6 @@ fn run() -> Result<()> {
                 player.respawn(ws.spawn);
                 camera.reset(ws.spawn);
                 probe.reset();
-                dyn_lights.reset(idx);
                 reset_history = true;
                 #[cfg(dev_tools)]
                 dev.world_loaded();
@@ -515,7 +512,6 @@ fn run() -> Result<()> {
             player.respawn(ws.spawn);
             camera.reset(ws.spawn);
             probe.reset();
-            dyn_lights.reset(ws.index);
             reset_history = true;
         }
         // VSync on / off (the next present)
@@ -526,7 +522,6 @@ fn run() -> Result<()> {
         #[cfg(dev_tools)]
         {
             if dev.keys(&frame_input, &mut ws, &mut player, &mut camera, &mut probe) {
-                dyn_lights.reset(ws.index);
                 reset_history = true;
             }
         }
@@ -548,7 +543,6 @@ fn run() -> Result<()> {
                 player.respawn(ws.spawn); // fell out of the world
                 camera.reset(ws.spawn);
                 probe.reset();
-                dyn_lights.reset(ws.index);
             }
         }
         let alpha = clock.alpha();
@@ -658,23 +652,13 @@ fn run() -> Result<()> {
             ae_reference_ev(ws.index, params.sun_dir[1]),
             AE_DAY_SCENE[ws.index.min(2)],
         ];
-        // Dynamic lights: the fireflies drift / respawn around the ball, then this frame's
-        // lights near the camera (none in open daylight away from the Shards and the ball)
-        dyn_lights.update(&ws.field, player.body.pos, sim_dt);
-        dyn_lights.fill(&mut params, camera.pos, &view_proj, &ws.shards, time, ball_pos, player.charge_ratio(), ws.tod_progress());
-        // development builds: L turns them off, or the firefly tile masks off (under F7 the same
-        // frame each way)
+        // Dynamic point lights near the camera: the uncollected Shards and the charging ball
+        // (none away from them)
+        dynlights::fill(&mut params, camera.pos, &view_proj, &ws.shards, time, ball_pos, player.charge_ratio());
+        // development builds: L turns them off (under F7 the same frame each way)
         #[cfg(dev_tools)]
-        match dev.lights {
-            1 => {
-                params.dyn_light_counts = [0; 4];
-                dyn_lights.counts = [0; 2];
-            }
-            2 => {
-                let all = ((1u64 << params.dyn_light_counts[1]) - 1) as u32;
-                params.firefly_tile_mask = [[all; 4]; 8];
-            }
-            _ => {}
+        if dev.lights_off {
+            params.dyn_light_count = 0;
         }
         // Irradiance: this frame's chunk of the next time of day's volume (if any) and the
         // cross-fade toward it while the sky changes
@@ -697,7 +681,7 @@ fn run() -> Result<()> {
 
         // development builds: statistics and the diagnostic title
         #[cfg(dev_tools)]
-        dev.frame_done(hwnd, dt, &renderer, &ws, &player, &camera, &probe, audio.device_ok, dyn_lights.counts);
+        dev.frame_done(hwnd, dt, &renderer, &ws, &player, &camera, &probe, audio.device_ok, params.dyn_light_count);
     }
 
     #[cfg(debug_assertions)]

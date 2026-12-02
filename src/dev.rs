@@ -4,8 +4,7 @@
 //!  N   warp next to the next uncollected shard
 //!  J   look at the next uncollected shard from ~20 m (outside its 12 m pickup range): its
 //!      dynamic light on the ground
-//!  L   dynamic lights: on / off / on without the firefly tile masks (with F7: the same frame
-//!      each way)
+//!  L   dynamic point lights on / off (with F7: the same frame each way)
 //!  U   drop onto a cave floor below (World 1 Menger halls, World 3 roofed caves)
 //!  T   step the time of day (smooth transition)
 //!  F7  freeze the simulation (camera, ball, time of day) for A/B screenshots
@@ -66,9 +65,8 @@ pub struct Dev {
     pub view: u32,
     /// F7: simulation frozen
     pub paused: bool,
-    /// L: dynamic lights 0 as usual, 1 none uploaded, 2 every firefly in every screen tile (the
-    /// tile masks off: the same image, or they cut light off)
-    pub lights: u8,
+    /// L: no dynamic point lights uploaded
+    pub lights_off: bool,
     /// Total floating-origin shift since the world was loaded (title: absolute position)
     origin_offset: Vec3,
     origin_shifts: u32,
@@ -89,7 +87,7 @@ impl Dev {
             next_shard: 0,
             view: 0,
             paused: false,
-            lights: 0,
+            lights_off: false,
             origin_offset: Vec3::ZERO,
             origin_shifts: 0,
             unpack_ms,
@@ -143,7 +141,7 @@ impl Dev {
             ws.set_phase((ws.phase + 1) % TIME_PHASES.len());
         }
         if input.pressed(b'L' as usize) {
-            self.lights = (self.lights + 1) % 3;
+            self.lights_off = !self.lights_off;
         }
         if input.pressed(VK_F7) {
             self.paused = !self.paused;
@@ -166,7 +164,7 @@ impl Dev {
         camera: &OrbitCamera,
         probe: &AcousticProbe,
         audio_ok: bool,
-        dyn_counts: [u32; 2],
+        dyn_count: u32,
     ) {
         let d = &renderer.diag;
         self.stat_frames += 1;
@@ -202,7 +200,7 @@ impl Dev {
             String::new()
         };
         let title = format!(
-            "Rolling Through Voxel Worlds [dev] | {:.1} FPS | GPU {:.2} ms{} | peak IRR {:.2} frame {:.1} ms | AE {:+.2} EV (target {:+.2}) scene {:.2} ({:.2}) | {}x{} -> {}x{} | {} | {} | [{}] {} | Speed {:.1} (Max {:.1}) | Energy {:.0}/{:.0} Charge {:.0}/{:.0} | FOV {:.0} | Enc {:.2} Room {:.2} | bake {:.1}+{:.1}+{:.1} ms unpack {:.2} ms | abs {:.0},{:.0} y {:.0} shifts {}{}{}{} | DL {}/{}{}",
+            "Rolling Through Voxel Worlds [dev] | {:.1} FPS | GPU {:.2} ms{} | peak IRR {:.2} frame {:.1} ms | AE {:+.2} EV (target {:+.2}) scene {:.2} ({:.2}) | {}x{} -> {}x{} | {} | {} | [{}] {} | Speed {:.1} (Max {:.1}) | Energy {:.0}/{:.0} Charge {:.0}/{:.0} | FOV {:.0} | Enc {:.2} Room {:.2} | bake {:.1}+{:.1}+{:.1} ms unpack {:.2} ms | abs {:.0},{:.0} y {:.0} shifts {}{}{}{} | DL {}{}",
             fps,
             d.gpu_ms,
             passes,
@@ -240,9 +238,8 @@ impl Dev {
             if self.paused { " | PAUSED" } else { "" },
             if input::is_locked() { "" } else { " | click to lock" },
             if audio_ok { "" } else { " | NO AUDIO DEVICE" },
-            dyn_counts[0],
-            dyn_counts[1],
-            ["", " off", " untiled"][self.lights as usize],
+            dyn_count,
+            if self.lights_off { " off" } else { "" },
         );
         unsafe {
             let _ = SetWindowTextW(hwnd, &HSTRING::from(title));

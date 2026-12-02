@@ -2787,21 +2787,11 @@ float3 ToDisplay(float3 linearHdr)
     return LinearToSRGB(PBRNeutralToneMapping(c));
 }
 
-// ---- Dynamic lights (exp/dynamic-lights; src/dynlights.rs) ----
-// Additive only, on top of all the lighting above: layer A point lights (the uncollected Shards,
-// the charging ball) and layer B fireflies, which also light the terrain within a few metres.
-// No shadows (the baked distance volume is not metric in Worlds 2 / 3). The positions arrive
-// wrapped to the world-repeat copy next to the camera; counts 0 skip all of it.
+// ---- Dynamic point lights (exp/point-lights; src/dynlights.rs) ----
+// Additive only, on top of all the lighting above: the uncollected Shards and the charging ball.
+// No shadows (the baked distance volume is not metric in Worlds 2 / 3); a count of 0 skips all
+// of it.
 static const float DYN_WRAP = 0.12;          // wrap diffuse: the far side still gets a little
-static const float FF_LIGHT_GAIN = 0.6;      // a firefly's light on the terrain (at most 1.2, under sunlight's ~1.8)
-static const float FF_CORE_RADIUS = 0.045;   // m: the glowing core (Gaussian)
-static const float FF_CORE_GAIN = 40.0;      // its HDR radiance (the bloom spreads it)
-static const float FF_HALO_RADIUS = 0.42;    // m: the glowing air around it (exponential)
-static const float FF_HALO_GAIN = 1.2;
-static const float FF_HALO_END = 6.0;        // the halo ends at this x its radius (exactly 0 beyond)
-static const float FF_NEAR_FADE = 0.6;       // m from the near plane: fades in over 0.6 .. 2 m
-static const float FF_FADE_FROM = 35.0;      // m: fades out from here ...
-static const float FF_FADE_TO = 45.0;        // ... to here (the CPU uploads up to 45 m)
 
 // saturate(1 - (d/R)^4)^2 / (d^2 + 0.5) from d^2 and R^2: 0 from R on (window_atten in src/dynlights.rs)
 float DynWindowAtten(float d2, float r2)
@@ -2811,21 +2801,11 @@ float DynWindowAtten(float d2, float r2)
     return w * w / (d2 + 0.5);
 }
 
-// The fireflies that can reach pixel px (a bit each; src/dynlights.rs sets them per 8 x 4
-// screen tile from each one's light sphere, conservatively): the loops below visit only these
-uint FireflyTileMask(uint2 px)
-{
-    float2 uv = (float2(px) + 0.5) * _ScreenSize.zw;
-    uint t = min(uint(uv.y * 4.0), 3u) * 8u + min(uint(uv.x * 8.0), 7u);
-    return _FireflyTileMask[t >> 2][t & 3u];
-}
-
-// Irradiance of the dynamic lights at terrain point p with normal n (N.L plus a little wrap);
-// ffMask: the fireflies to visit (FireflyTileMask)
-float3 DynamicIrradiance(float3 p, float3 n, uint ffMask)
+// Irradiance of the dynamic point lights at terrain point p with normal n (N.L plus a little wrap)
+float3 DynamicIrradiance(float3 p, float3 n)
 {
     float3 e = float3(0.0, 0.0, 0.0);
-    uint na = min(_DynLightCounts.x, 8u);
+    uint na = min(_DynLightCount, 8u);
     [loop]
     for (uint i = 0; i < na; i++)
     {
@@ -2837,59 +2817,8 @@ float3 DynamicIrradiance(float3 p, float3 n, uint ffMask)
         float nl = dot(n, l) * rsqrt(max(d2, 1e-6));
         e += _DynLightColor[i].rgb * (DynWindowAtten(d2, r2) * (max(nl, 0.0) + saturate((nl + 0.5) / 1.5) * DYN_WRAP));
     }
-    float rf2 = _FireflyColorRad.w * _FireflyColorRad.w;
-    float ff = 0.0;
-    [loop]
-    while (ffMask != 0u)
-    {
-        uint j = firstbitlow(ffMask);
-        ffMask &= ffMask - 1u;
-        float4 f = _FireflyPos[j];
-        float3 l = f.xyz - p;
-        float d2 = dot(l, l);
-        if (d2 >= rf2) continue;
-        float nl = dot(n, l) * rsqrt(max(d2, 1e-6));
-        ff += f.w * DynWindowAtten(d2, rf2) * (max(nl, 0.0) + saturate((nl + 0.5) / 1.5) * DYN_WRAP);
-    }
-    return e + _FireflyColorRad.rgb * (ff * FF_LIGHT_GAIN);
+    return e;
 }
-
-// The fireflies seen along the view ray up to tEnd (whatever is there hides the ones behind
-// it): a Gaussian core at least about a pixel wide (its flux kept, so a far one does not
-// shimmer) and an exponential halo of glowing air that ends exactly at FF_HALO_END radii;
-// ffMask: the fireflies to visit (FireflyTileMask)
-float3 FireflyGlow(float3 ro, float3 rd, float tEnd, uint ffMask)
-{
-    if (ffMask == 0u) return float3(0.0, 0.0, 0.0);
-    // world-space pixel footprint per metre at the screen centre (as BeamGlow)
-    uint2 c = uint2(_ScreenSize.xy * 0.5);
-    float3 o0, d0, o1, d1;
-    GetPrimaryRay(c, o0, d0);
-    GetPrimaryRay(c + uint2(0, 1), o1, d1);
-    float pixelAngle = length(d1 - d0);
-    float haloEnd = FF_HALO_END * FF_HALO_RADIUS;
-    float haloFloor = exp(-FF_HALO_END);
-    float glow = 0.0;
-    [loop]
-    while (ffMask != 0u)
-    {
-        uint i = firstbitlow(ffMask);
-        ffMask &= ffMask - 1u;
-        float4 f = _FireflyPos[i];
-        float3 v = f.xyz - ro;
-        float t = dot(v, rd);
-        if (t <= 0.0 || t >= tEnd) continue;
-        float dp2 = max(dot(v, v) - t * t, 0.0);
-        if (dp2 >= haloEnd * haloEnd) continue;
-        float rc = max(FF_CORE_RADIUS, t * pixelAngle * 0.75);
-        float core = exp(-dp2 / (rc * rc)) * (FF_CORE_RADIUS * FF_CORE_RADIUS) / (rc * rc);
-        float halo = max(exp(-sqrt(dp2) / FF_HALO_RADIUS) - haloFloor, 0.0);
-        float fade = smoothstep(FF_NEAR_FADE, FF_NEAR_FADE + 1.4, t) * (1.0 - smoothstep(FF_FADE_FROM, FF_FADE_TO, t));
-        glow += f.w * fade * (core * FF_CORE_GAIN + halo * FF_HALO_GAIN);
-    }
-    return _FireflyColorRad.rgb * glow;
-}
-
 // =========================================================================
 // Kernel 3: Resolve in linear HDR with directional aerial perspective
 // =========================================================================
@@ -2935,11 +2864,6 @@ void CSResolve(uint3 id : SV_DispatchThreadID)
         }
 #endif
         skyColor += BeamGlow(ro, rd, _MaxDistance);
-        [branch]
-        if (_DynLightCounts.y != 0u && !DebugViewActive())
-        {
-            skyColor += FireflyGlow(ro, rd, _MaxDistance, FireflyTileMask(id.xy));
-        }
         _PreSharpColorOut[id.xy] = float4(max(skyColor, 0.0), 1.0); // linear HDR (bloom, then CSToneMap)
         return;
     }
@@ -2958,12 +2882,11 @@ void CSResolve(uint3 id : SV_DispatchThreadID)
     float3 litColor = albedoData.rgb * totalIrradiance;
     // dynamic lights, added to the lit surface (fogged with it). Not on the ball, the crystals
     // or an F8 view: those write albedo exactly 1 (no terrain colour has three equal channels)
-    uint ffMask = _DynLightCounts.y != 0u ? FireflyTileMask(id.xy) : 0u;
     [branch]
-    if ((_DynLightCounts.x != 0u || ffMask != 0u) && any(albedoData.rgb != 1.0))
+    if (_DynLightCount != 0u && any(albedoData.rgb != 1.0))
     {
         float3 n = _ResolveNormalIn.Load(int3(id.xy, 0)).xyz;
-        litColor += albedoData.rgb * DynamicIrradiance(hitPos, n, ffMask);
+        litColor += albedoData.rgb * DynamicIrradiance(hitPos, n);
     }
 
     // Fog in two layers, split by how open the air along the view ray is (baked sky
@@ -3026,11 +2949,6 @@ void CSResolve(uint3 id : SV_DispatchThreadID)
     }
 #endif
     finalLinear += BeamGlow(ro, rd, hitT);
-    [branch]
-    if (ffMask != 0u && !DebugViewActive())
-    {
-        finalLinear += FireflyGlow(ro, rd, hitT, ffMask);
-    }
 
     _PreSharpColorOut[id.xy] = float4(max(finalLinear, 0.0), 1.0); // linear HDR (bloom, then CSToneMap)
 }

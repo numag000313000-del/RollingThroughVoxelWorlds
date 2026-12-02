@@ -125,23 +125,17 @@ pub struct FrameParams {
     /// reference exposed log2 luminance of this world and time of day
     pub exposure_params: [f32; 4],
 
-    // ---- Dynamic lights (src/dynlights.rs; CSResolve) ----
-    /// x: layer A lights in use (0..8), y: fireflies in use (0..32), z / w: 0
-    pub dyn_light_counts: [u32; 4],
-    /// Layer A: xyz position (wrapped near the camera), w radius
+    // ---- Dynamic point lights (src/dynlights.rs; CSResolve) ----
+    /// xyz position, w radius (the light ends there)
     pub dyn_light_pos_rad: [[f32; 4]; 8],
-    /// Layer A: rgb linear colour x intensity, w kind (0 Shard, 1 charge)
+    /// rgb linear colour x intensity, w 0
     pub dyn_light_color: [[f32; 4]; 8],
-    /// Layer B: xyz position (wrapped near the camera), w brightness 0..1
-    pub firefly_pos: [[f32; 4]; 32],
-    /// Layer B: rgb the world's firefly colour, w radius on the terrain
-    pub firefly_color_rad: [f32; 4],
-    /// Layer B: per 8 x 4 screen tile (row by row from the top left, 4 per row here) a bit per
-    /// firefly whose light sphere can reach it
-    pub firefly_tile_mask: [[u32; 4]; 8],
+    /// Lights in use (0..8; 0 skips them all). The struct ends here: 900 bytes used, padded to
+    /// 1024 by the 256-byte alignment (the 8 lights do not fit in v1.0.0's 768)
+    pub dyn_light_count: u32,
 }
 
-const _: () = assert!(size_of::<FrameParams>() == 1792);
+const _: () = assert!(size_of::<FrameParams>() == 1024);
 // The HLSL cbuffer packing (frame_params.hlsli, checked against the dxc reflection dump): the
 // scalar rows and the float4 / array members after them sit at these offsets
 const _: () = {
@@ -153,12 +147,9 @@ const _: () = {
     assert!(offset_of!(FrameParams, shard_base) == 400);
     assert!(offset_of!(FrameParams, post_params) == 592);
     assert!(offset_of!(FrameParams, exposure_params) == 624);
-    assert!(offset_of!(FrameParams, dyn_light_counts) == 640);
-    assert!(offset_of!(FrameParams, dyn_light_pos_rad) == 656);
-    assert!(offset_of!(FrameParams, dyn_light_color) == 784);
-    assert!(offset_of!(FrameParams, firefly_pos) == 912);
-    assert!(offset_of!(FrameParams, firefly_color_rad) == 1424);
-    assert!(offset_of!(FrameParams, firefly_tile_mask) == 1440);
+    assert!(offset_of!(FrameParams, dyn_light_pos_rad) == 640);
+    assert!(offset_of!(FrameParams, dyn_light_color) == 768);
+    assert!(offset_of!(FrameParams, dyn_light_count) == 896);
 };
 
 /// Intermediate textures. Index into `Targets::tex`.
