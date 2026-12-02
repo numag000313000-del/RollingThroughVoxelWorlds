@@ -1,0 +1,1271 @@
+//! Real-time procedural audio shared by the game and tools/sound_lab.
+//! Loops (rolling / wind / charge), one-shot SFX, a chord-pad BGM driven by
+//! `chord_data::WorldBgmData`, and a master bus (ping-pong delay, Schroeder reverb,
+//! DC blocker, tanh limiter). Every tunable value comes from `SoundParams`.
+//! Buffers are allocated in `new()`; `render_stereo` never allocates and never locks.
+
+use std::f32::consts::{PI, TAU};
+
+use crate::chord_data::{WorldBgmData, WORLD_BGM};
+use crate::sound_params::{SoundParams, DEFAULT_PARAMS};
+
+pub const SAMPLE_RATE: f32 = 48_000.0;
+pub const EVENT_COUNT: usize = 5;
+
+/// Mix-mute bits for `AudioSnapshot::mix_mute` (solo / mute in tools/sound_lab)
+#[allow(dead_code)]
+pub const MIX_ROLL: u32 = 1;
+#[allow(dead_code)]
+pub const MIX_WIND: u32 = 2;
+#[allow(dead_code)]
+pub const MIX_CHARGE: u32 = 4;
+#[allow(dead_code)]
+pub const MIX_SFX: u32 = 8;
+#[allow(dead_code)]
+pub const MIX_BGM: u32 = 16;
+
+/// One-shot event kinds (index into `AudioSnapshot::events`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AudioEvent {
+    Jump = 0,
+    /// strength = charge ratio 0..1
+    Dash = 1,
+    /// strength = approach speed (m/s)
+    Impact = 2,
+    /// strength = shards collected so far (1..4)
+    Shard = 3,
+    /// strength = new world id (0..2)
+    WorldSwitch = 4,
+}
+
+/// Game state as seen by the audio thread for one block.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct AudioSnapshot {
+    pub speed: f32,
+    pub grounded: bool,
+    /// 0..1
+    pub charge: f32,
+    /// 0..2
+    pub world: u32,
+    /// Time-of-day progress 0.0 .. 4.0 (fractional during transitions)
+    pub tod: f32,
+    pub muted: bool,
+    pub focused: bool,
+    /// Parts to silence (MIX_* bits); 0 in the game
+    pub mix_mute: u32,
+    /// Acoustic space around the player (acoustics.rs): 0 open sky .. 1 fully enclosed
+    pub enclosure: f32,
+    /// 0 tight .. 1 huge space
+    pub room_size: f32,
+    /// Per event kind: (monotonic counter, strength of the latest event)
+    pub events: [(u32, f32); EVENT_COUNT],
+}
+
+// ---------------------------------------------------------------------------
+// Building blocks
+// ---------------------------------------------------------------------------
+
+struct Rng(u32);
+
+impl Rng {
+    fn next(&mut self) -> u32 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 17;
+        x ^= x << 5;
+        self.0 = x;
+        x
+    }
+    /// Uniform [-1, 1)
+    fn white(&mut self) -> f32 {
+        (self.next() >> 8) as f32 * (2.0 / 16_777_216.0) - 1.0
+    }
+}
+
+/// Topology-preserving (Simper) state-variable filter.
+#[derive(Clone, Copy, Default)]
+struct Svf {
+    ic1: f32,
+    ic2: f32,
+}
+
+#[derive(Clone, Copy)]
+struct SvfCoef {
+    a1: f32,
+    a2: f32,
+    a3: f32,
+    k: f32,
+}
+
+impl SvfCoef {
+    fn new(cutoff: f32, q: f32) -> Self {
+        let g = (PI * cutoff.clamp(20.0, SAMPLE_RATE * 0.45) / SAMPLE_RATE).tan();
+        let k = 1.0 / q.clamp(0.3, 30.0);
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        SvfCoef { a1, a2: g * a1, a3: g * g * a1, k }
+    }
+}
+
+impl Svf {
+    /// Returns (low-pass, band-pass, high-pass)
+    fn tick(&mut self, x: f32, c: &SvfCoef) -> (f32, f32, f32) {
+        let v3 = x - self.ic2;
+        let v1 = c.a1 * self.ic1 + c.a2 * v3;
+        let v2 = self.ic2 + c.a2 * self.ic1 + c.a3 * v3;
+        self.ic1 = 2.0 * v1 - self.ic1;
+        self.ic2 = 2.0 * v2 - self.ic2;
+        if !self.ic1.is_finite() || !self.ic2.is_finite() {
+            *self = Svf::default();
+            return (0.0, 0.0, 0.0);
+        }
+        (v2, v1, x - c.k * v1 - v2)
+    }
+
+    /// Band-pass normalised to unity gain at the centre frequency.
+    fn band(&mut self, x: f32, c: &SvfCoef) -> f32 {
+        self.tick(x, c).1 * c.k
+    }
+}
+
+fn midi_hz(note: f32) -> f32 {
+    440.0 * 2f32.powf((note - 69.0) / 12.0)
+}
+
+fn sine(phase: f32) -> f32 {
+    (TAU * phase).sin()
+}
+
+/// Triangle in [-1, 1] for phase in [0, 1)
+fn tri(phase: f32) -> f32 {
+    4.0 * (phase - 0.5).abs() - 1.0
+}
+
+fn wrap(phase: f32) -> f32 {
+    phase - phase.floor()
+}
+
+/// PolyBLEP residual for band-limited discontinuities.
+fn poly_blep(t: f32, dt: f32) -> f32 {
+    if t < dt {
+        let t = t / dt;
+        t + t - t * t - 1.0
+    } else if t > 1.0 - dt {
+        let t = (t - 1.0) / dt;
+        t * t + t + t + 1.0
+    } else {
+        0.0
+    }
+}
+
+/// Band-limited sawtooth in [-1, 1]
+fn saw(phase: f32, inc: f32) -> f32 {
+    2.0 * phase - 1.0 - poly_blep(phase, inc.clamp(1e-6, 0.5))
+}
+
+/// One-pole smoothing factor for a time constant (seconds) at a given update rate.
+fn smooth_k(time_s: f32, rate: f32) -> f32 {
+    1.0 - (-1.0 / (time_s.max(1e-4) * rate)).exp()
+}
+
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// Piecewise-linear lookup over tod 0..4 (5 points).
+fn tod_curve(t: f32, pts: [f32; 5]) -> f32 {
+    let t = t.clamp(0.0, 4.0);
+    let i = (t.floor() as usize).min(3);
+    let f = t - i as f32;
+    pts[i] + (pts[i + 1] - pts[i]) * f
+}
+
+fn pan_gains(pan: f32) -> (f32, f32) {
+    let a = (pan.clamp(-1.0, 1.0) + 1.0) * 0.25 * PI;
+    (a.cos(), a.sin())
+}
+
+/// Log-shaped 0..1 ramp of `speed` between `start` and `full`.
+fn speed_curve(speed: f32, start: f32, full: f32) -> f32 {
+    let span = (full - start).max(1.0);
+    let s = (speed - start).max(0.0);
+    ((1.0 + s / (span / 32.0)).ln() / 33f32.ln()).clamp(0.0, 1.0)
+}
+
+// ---------------------------------------------------------------------------
+// One-shot voices
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ShotKind {
+    Off,
+    Jump,
+    Dash,
+    Impact,
+    Bell,
+    Chime,
+}
+
+#[derive(Clone, Copy)]
+struct OneShot {
+    kind: ShotKind,
+    t: f32,
+    delay: f32,
+    gain: f32,
+    f0: f32,
+    phase: f32,
+    phase2: f32,
+    pan: f32,
+    svf: Svf,
+    svf2: Svf,
+}
+
+impl OneShot {
+    const OFF: OneShot = OneShot {
+        kind: ShotKind::Off,
+        t: 0.0,
+        delay: 0.0,
+        gain: 0.0,
+        f0: 0.0,
+        phase: 0.0,
+        phase2: 0.0,
+        pan: 0.0,
+        svf: Svf { ic1: 0.0, ic2: 0.0 },
+        svf2: Svf { ic1: 0.0, ic2: 0.0 },
+    };
+
+    fn duration(&self, p: &SoundParams) -> f32 {
+        match self.kind {
+            ShotKind::Off => 0.0,
+            ShotKind::Jump => p.jump_time * 1.2,
+            ShotKind::Dash => (p.dash_sub_decay * 6.0).max(p.dash_whoosh_time) + 0.02,
+            ShotKind::Impact => p.impact_decay * 7.0 + 0.01,
+            ShotKind::Bell => p.shard_decay * 5.0,
+            ShotKind::Chime => p.world_decay * 5.0,
+        }
+    }
+
+    /// Returns (left, right, fx send)
+    fn tick(&mut self, rng: &mut Rng, p: &SoundParams) -> (f32, f32, f32) {
+        let dt = 1.0 / SAMPLE_RATE;
+        if self.delay > 0.0 {
+            self.delay -= dt;
+            return (0.0, 0.0, 0.0);
+        }
+        let t = self.t;
+        let (l, r, send) = match self.kind {
+            ShotKind::Off => return (0.0, 0.0, 0.0),
+            ShotKind::Jump => {
+                // rising sine + a puff of air
+                let dur = p.jump_time;
+                let f = p.jump_f0 * (p.jump_f1 / p.jump_f0).powf((t / dur).min(1.0));
+                self.phase = wrap(self.phase + f * dt);
+                let env = (t / 0.005).min(1.0) * (1.0 - (t / dur).min(1.0)).powi(2);
+                let air_env = (1.0 - (t / (dur * 0.7)).min(1.0)).powi(2);
+                let (_, _, hp) = self.svf.tick(rng.white(), &SvfCoef::new(4000.0, 0.7));
+                let s = sine(self.phase) * env * p.jump_gain + hp * air_env * p.jump_air_gain;
+                (s, s, 0.1)
+            }
+            ShotKind::Dash => {
+                // 1) sub impact: log pitch drop + soft saturation
+                let f = p.dash_sub_f0 * (p.dash_sub_f1 / p.dash_sub_f0).powf((t / p.dash_sub_time).min(1.0));
+                self.phase = wrap(self.phase + f * dt);
+                let sub_env = (t / 0.004).min(1.0) * (-t / p.dash_sub_decay).exp();
+                let drive = p.dash_sub_drive;
+                let sub = (sine(self.phase) * drive).tanh() / drive.tanh() * sub_env;
+                // 2) doppler whoosh: stereo high-Q band-passed noise, fast exponential sweep
+                let wt = (t / p.dash_whoosh_time).min(1.0);
+                let fc = p.dash_whoosh_f0 * (p.dash_whoosh_f1 / p.dash_whoosh_f0).powf(wt);
+                let q = p.dash_whoosh_q;
+                let wl = self.svf.band(rng.white(), &SvfCoef::new(fc * 0.94, q));
+                let wr = self.svf2.band(rng.white(), &SvfCoef::new(fc * 1.06, q));
+                let w_env = (t / 0.015).min(1.0) * (1.0 - wt).powf(1.5) * q.sqrt() * 0.6;
+                let sub_g = 0.6 * p.dash_gain;
+                let wh_g = p.dash_whoosh_gain * p.dash_gain;
+                // 3) the send carries the tail into reverb / delay
+                (
+                    sub * sub_g + wl * w_env * wh_g,
+                    sub * sub_g + wr * w_env * wh_g,
+                    p.dash_send,
+                )
+            }
+            ShotKind::Impact => {
+                let f = p.impact_f0 * (p.impact_f1 / p.impact_f0).powf((t / (p.impact_decay * 2.5)).min(1.0));
+                self.phase = wrap(self.phase + f * dt);
+                let env = (t / 0.002).min(1.0) * (-t / p.impact_decay).exp();
+                let click = rng.white() * (-t / 0.004).exp() * p.impact_click;
+                let s = (sine(self.phase) * env + click) * p.impact_gain;
+                (s, s, 0.05)
+            }
+            ShotKind::Bell => {
+                // FM bell, decaying index
+                self.phase = wrap(self.phase + self.f0 * dt);
+                self.phase2 = wrap(self.phase2 + self.f0 * p.shard_ratio * dt);
+                let index = p.shard_index * (-t / (p.shard_decay * 0.4)).exp() + 0.15;
+                let env = (t / 0.002).min(1.0) * (-t / p.shard_decay).exp();
+                let s = (TAU * self.phase + index * sine(self.phase2)).sin() * env * p.shard_gain;
+                (s, s, p.shard_send)
+            }
+            ShotKind::Chime => {
+                // short low-pass swept chime: root + fifth + octave
+                self.phase = wrap(self.phase + self.f0 * dt);
+                self.phase2 = wrap(self.phase2 + self.f0 * 1.5 * dt);
+                let x = sine(self.phase) + 0.6 * sine(self.phase2) + 0.3 * tri(wrap(self.phase * 2.0));
+                let cutoff = 300.0 * 10f32.powf((t / (p.world_decay * 1.2)).min(1.0));
+                let (lp, _, _) = self.svf.tick(x, &SvfCoef::new(cutoff, 0.9));
+                let env = (t / 0.02).min(1.0) * (-t / p.world_decay).exp();
+                let s = lp * env * p.world_gain;
+                (s, s, p.world_send)
+            }
+        };
+        self.t += dt;
+        if self.t >= self.duration(p) {
+            self.kind = ShotKind::Off;
+        }
+        let (gl, gr) = pan_gains(self.pan);
+        let g = self.gain;
+        (l * g * gl * std::f32::consts::SQRT_2, r * g * gr * std::f32::consts::SQRT_2, (l + r) * 0.5 * g * send)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Master-bus effects
+// ---------------------------------------------------------------------------
+
+struct Comb {
+    buf: Box<[f32]>,
+    idx: usize,
+    store: f32,
+}
+
+impl Comb {
+    fn new(len: usize) -> Self {
+        Comb { buf: vec![0.0; len].into_boxed_slice(), idx: 0, store: 0.0 }
+    }
+    fn tick(&mut self, x: f32, feedback: f32, damp: f32) -> f32 {
+        let y = self.buf[self.idx];
+        self.store = y * (1.0 - damp) + self.store * damp;
+        self.buf[self.idx] = x + self.store * feedback;
+        self.idx = (self.idx + 1) % self.buf.len();
+        y
+    }
+}
+
+struct Allpass {
+    buf: Box<[f32]>,
+    idx: usize,
+}
+
+impl Allpass {
+    fn new(len: usize) -> Self {
+        Allpass { buf: vec![0.0; len].into_boxed_slice(), idx: 0 }
+    }
+    fn tick(&mut self, x: f32) -> f32 {
+        let b = self.buf[self.idx];
+        let y = b - x;
+        self.buf[self.idx] = x + b * 0.5;
+        self.idx = (self.idx + 1) % self.buf.len();
+        y
+    }
+}
+
+/// Schroeder reverb: 4 parallel damped combs + 2 series allpasses per channel
+/// (right channel uses slightly longer delays for stereo width).
+struct Reverb {
+    combs: [[Comb; 4]; 2],
+    allpasses: [[Allpass; 2]; 2],
+}
+
+impl Reverb {
+    fn new() -> Self {
+        // Freeverb tunings (44.1 kHz) scaled to 48 kHz; right = left + 25 samples
+        const COMB: [usize; 4] = [1214, 1293, 1390, 1476];
+        const AP: [usize; 2] = [605, 480];
+        let ch = |spread: usize| (COMB.map(|l| Comb::new(l + spread)), AP.map(|l| Allpass::new(l + spread)));
+        let (cl, al) = ch(0);
+        let (cr, ar) = ch(25);
+        Reverb { combs: [cl, cr], allpasses: [al, ar] }
+    }
+    fn tick(&mut self, x: f32, room: f32, damp: f32) -> (f32, f32) {
+        let mut out = [0.0f32; 2];
+        for (ch, o) in out.iter_mut().enumerate() {
+            let mut s = 0.0;
+            for c in self.combs[ch].iter_mut() {
+                s += c.tick(x, room, damp);
+            }
+            for a in self.allpasses[ch].iter_mut() {
+                s = a.tick(s);
+            }
+            *o = s;
+        }
+        (out[0], out[1])
+    }
+}
+
+/// Ping-pong delay (times from SoundParams, up to 1 s) with damped feedback.
+struct PingPong {
+    l: Box<[f32]>,
+    r: Box<[f32]>,
+    w: usize,
+    damp_l: f32,
+    damp_r: f32,
+}
+
+impl PingPong {
+    const LEN: usize = SAMPLE_RATE as usize + 1;
+    fn new() -> Self {
+        PingPong {
+            l: vec![0.0; Self::LEN].into_boxed_slice(),
+            r: vec![0.0; Self::LEN].into_boxed_slice(),
+            w: 0,
+            damp_l: 0.0,
+            damp_r: 0.0,
+        }
+    }
+    fn tick(&mut self, x: f32, p: &SoundParams) -> (f32, f32) {
+        let read = |buf: &[f32], time: f32, w: usize| {
+            let d = ((time.clamp(0.01, 1.0) * SAMPLE_RATE) as usize).clamp(1, Self::LEN - 1);
+            buf[(w + Self::LEN - d) % Self::LEN]
+        };
+        let dl = read(&self.l, p.delay_time_l, self.w);
+        let dr = read(&self.r, p.delay_time_r, self.w);
+        self.damp_l += (dr - self.damp_l) * 0.35;
+        self.damp_r += (dl - self.damp_r) * 0.35;
+        let fb = p.delay_feedback.clamp(0.0, 0.95);
+        self.l[self.w] = x + self.damp_l * fb;
+        self.r[self.w] = self.damp_r * fb;
+        self.w = (self.w + 1) % Self::LEN;
+        (dl, dr)
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Synth
+// ---------------------------------------------------------------------------
+
+const MAX_SHOTS: usize = 16;
+const PAD_VOICES: usize = 6;
+/// Parameter / filter-coefficient update interval (samples)
+const CONTROL_BLOCK: usize = 32;
+/// The enclosure never pushes the reverb comb feedback above this (a higher
+/// `reverb_room` set by hand is kept as is)
+const REVERB_FEEDBACK_CAP: f32 = 0.94;
+/// BGM low-pass cutoff in the open (effectively bypassed)
+const CAVE_LPF_OPEN_HZ: f32 = 18_000.0;
+
+#[derive(Clone, Copy, Default)]
+struct PadVoice {
+    freq: f32,
+    pa: f32,
+    pb: f32,
+}
+
+/// Slow, non-periodic wobble: two incommensurate LFOs plus low-passed noise.
+#[derive(Clone, Copy, Default)]
+struct Wobble {
+    a: f32,
+    b: f32,
+    n: f32,
+}
+
+impl Wobble {
+    fn tick(&mut self, rate: f32, block_dt: f32, rng: &mut Rng) -> f32 {
+        self.a = wrap(self.a + rate * block_dt);
+        self.b = wrap(self.b + rate * 1.618 * block_dt);
+        self.n += (rng.white() - self.n) * (rate * block_dt * 4.0).min(1.0);
+        (0.45 * sine(self.a) + 0.35 * sine(self.b) + 0.6 * self.n).clamp(-1.0, 1.0)
+    }
+}
+
+pub struct AudioSynth {
+    params: SoundParams,
+    worlds: [WorldBgmData; 3],
+    rng: Rng,
+    last_events: [u32; EVENT_COUNT],
+    events_primed: bool,
+
+    // smoothed controls (updated per control block)
+    speed_s: f32,
+    grounded_s: f32,
+    charge_s: f32,
+    charge_gate_s: f32,
+    tod_s: f32,
+    enclosure_s: f32,
+    room_s: f32,
+    master_vol: f32,
+    part_gain: [f32; 5],
+
+    // rolling
+    brown: f32,
+    roll_svf: Svf,
+    roll_am: f32,
+    roll_c: SvfCoef,
+    // wind: low air + 2 resonant whistles x 2 channels
+    air_svf: Svf,
+    air_c: SvfCoef,
+    whistle_svf: [[Svf; 2]; 2],
+    whistle_c: [[SvfCoef; 2]; 2],
+    wobble: [Wobble; 2],
+    // charge
+    charge_ph: [f32; 4],
+    charge_svf: Svf,
+    charge_c: SvfCoef,
+    charge_pulse: f32,
+    shimmer_svf: Svf,
+
+    shots: [OneShot; MAX_SHOTS],
+
+    // BGM
+    music_world: usize,
+    bgm_gain: f32,
+    step: usize,
+    beat_pos: f32,
+    pad: [[PadVoice; PAD_VOICES]; 2],
+    pad_count: [usize; 2],
+    pad_layer: usize,
+    pad_mix: f32,
+    pad_svf: [Svf; 2],
+    pad_c: SvfCoef,
+    /// BGM low-pass that closes with the enclosure
+    cave_svf: [Svf; 2],
+    cave_c: SvfCoef,
+    lfo: f32,
+    bass_freq: f32,
+    bass_target: f32,
+    bass_phase: f32,
+
+    // master bus
+    delay: PingPong,
+    reverb: Reverb,
+    dc_x: [f32; 2],
+    dc_y: [f32; 2],
+    /// Peak |sample| before the limiter during the last render (meters / clip warning)
+    pub peak_pre: [f32; 2],
+}
+
+impl Default for AudioSynth {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl AudioSynth {
+    pub fn new() -> Self {
+        let mut s = AudioSynth {
+            params: DEFAULT_PARAMS,
+            worlds: WORLD_BGM,
+            rng: Rng(0x9E37_79B9),
+            last_events: [0; EVENT_COUNT],
+            events_primed: false,
+            speed_s: 0.0,
+            grounded_s: 0.0,
+            charge_s: 0.0,
+            charge_gate_s: 0.0,
+            tod_s: 0.0,
+            enclosure_s: 0.0,
+            room_s: 0.5,
+            master_vol: 0.0,
+            part_gain: [1.0; 5],
+            brown: 0.0,
+            roll_svf: Svf::default(),
+            roll_am: 0.0,
+            roll_c: SvfCoef::new(200.0, 1.0),
+            air_svf: Svf::default(),
+            air_c: SvfCoef::new(100.0, 0.7),
+            whistle_svf: [[Svf::default(); 2]; 2],
+            whistle_c: [[SvfCoef::new(500.0, 8.0); 2]; 2],
+            wobble: [Wobble::default(), Wobble { a: 0.37, b: 0.71, n: 0.0 }],
+            charge_ph: [0.0; 4],
+            charge_svf: Svf::default(),
+            charge_c: SvfCoef::new(500.0, 0.7),
+            charge_pulse: 0.0,
+            shimmer_svf: Svf::default(),
+            shots: [OneShot::OFF; MAX_SHOTS],
+            music_world: 0,
+            bgm_gain: 0.0,
+            step: 0,
+            beat_pos: 0.0,
+            pad: [[PadVoice::default(); PAD_VOICES]; 2],
+            pad_count: [0; 2],
+            pad_layer: 0,
+            pad_mix: 1.0,
+            pad_svf: [Svf::default(); 2],
+            pad_c: SvfCoef::new(800.0, 0.7),
+            cave_svf: [Svf::default(); 2],
+            cave_c: SvfCoef::new(CAVE_LPF_OPEN_HZ, 0.6),
+            lfo: 0.0,
+            bass_freq: 0.0,
+            bass_target: 0.0,
+            bass_phase: 0.0,
+            delay: PingPong::new(),
+            reverb: Reverb::new(),
+            dc_x: [0.0; 2],
+            dc_y: [0.0; 2],
+            peak_pre: [0.0; 2],
+        };
+        s.load_step(0, true);
+        s
+    }
+
+    /// Replace the sound parameters (tools/sound_lab live tuning).
+    pub fn set_params(&mut self, p: &SoundParams) {
+        self.params = *p;
+    }
+
+    /// Replace the chord progressions; restarts the current world's progression.
+    pub fn set_bgm(&mut self, worlds: &[WorldBgmData; 3]) {
+        self.worlds = *worlds;
+        self.step = 0;
+        self.beat_pos = 0.0;
+        self.load_step(0, false);
+    }
+
+    /// Load chord step `index` of the current world into the inactive pad layer
+    /// (crossfade), or directly into the active one.
+    fn load_step(&mut self, index: usize, immediate: bool) {
+        let w = self.worlds[self.music_world];
+        let target = if immediate { self.pad_layer } else { 1 - self.pad_layer };
+        // an empty progression crossfades to silence (pad and bass) like any other step
+        let (notes, count) = match w.steps.get(index % w.steps.len().max(1)) {
+            Some(step) => (step.notes, (step.count as usize).min(PAD_VOICES)),
+            None => ([0; 6], 0),
+        };
+        let tr = w.transpose as f32;
+        for (i, v) in self.pad[target].iter_mut().enumerate().take(count) {
+            v.freq = midi_hz(notes[i] as f32 + tr);
+        }
+        self.pad_count[target] = count;
+        // sub bass: lowest chord note one octave down
+        if let Some(low) = notes[..count].iter().min() {
+            self.bass_target = midi_hz(*low as f32 + tr - 12.0);
+            if self.bass_freq <= 0.0 {
+                self.bass_freq = self.bass_target;
+            }
+        }
+        if immediate {
+            self.pad_mix = 1.0;
+            self.bass_freq = self.bass_target;
+        } else {
+            self.pad_layer = target;
+            self.pad_mix = 0.0;
+        }
+    }
+
+    fn spawn(&mut self, shot: OneShot) {
+        let slot = self.shots.iter().position(|s| s.kind == ShotKind::Off).unwrap_or_else(|| {
+            // steal the oldest
+            let mut best = 0;
+            for (i, s) in self.shots.iter().enumerate() {
+                if s.t > self.shots[best].t {
+                    best = i;
+                }
+            }
+            best
+        });
+        self.shots[slot] = shot;
+    }
+
+    fn trigger(&mut self, kind: AudioEvent, strength: f32) {
+        let base = OneShot { gain: 1.0, ..OneShot::OFF };
+        match kind {
+            AudioEvent::Jump => self.spawn(OneShot { kind: ShotKind::Jump, ..base }),
+            AudioEvent::Dash => {
+                let g = 0.4 + 0.6 * strength.clamp(0.0, 1.0);
+                self.spawn(OneShot { kind: ShotKind::Dash, gain: g, ..base });
+            }
+            AudioEvent::Impact => {
+                let g = ((strength - 3.5) / 15.0).clamp(0.08, 1.0);
+                self.spawn(OneShot { kind: ShotKind::Impact, gain: g, ..base });
+            }
+            AudioEvent::Shard => {
+                // rising arpeggio over the current chord root; the 4th resolves to a maj9 chord
+                let count = strength.round().clamp(1.0, 4.0) as usize;
+                let w = self.worlds[self.music_world];
+                let key = w
+                    .steps
+                    .first()
+                    .map(|s| s.notes[..(s.count as usize).clamp(1, 6)].iter().copied().min().unwrap_or(62))
+                    .unwrap_or(62) as f32
+                    + w.transpose as f32
+                    + 24.0;
+                let (notes, n): ([f32; 5], usize) = match count {
+                    1 => ([0.0, 7.0, 12.0, 0.0, 0.0], 3),
+                    2 => ([2.0, 9.0, 14.0, 0.0, 0.0], 3),
+                    3 => ([4.0, 11.0, 16.0, 19.0, 0.0], 4),
+                    _ => ([0.0, 4.0, 7.0, 11.0, 14.0], 5),
+                };
+                let lift = if count >= 4 { 12.0 } else { 0.0 };
+                let spacing = self.params.shard_spacing;
+                for (i, off) in notes.iter().take(n).enumerate() {
+                    self.spawn(OneShot {
+                        kind: ShotKind::Bell,
+                        delay: i as f32 * spacing,
+                        gain: if count >= 4 { 0.8 } else { 1.0 },
+                        f0: midi_hz(key + off + lift - 12.0),
+                        pan: (i as f32 / (n.max(2) - 1) as f32) * 1.2 - 0.6,
+                        ..base
+                    });
+                }
+            }
+            AudioEvent::WorldSwitch => {
+                let w = (strength.round() as usize).min(2);
+                let root = WORLD_BGM[w]
+                    .steps
+                    .first()
+                    .map(|s| s.notes[..(s.count as usize).clamp(1, 6)].iter().copied().min().unwrap_or(50))
+                    .unwrap_or(50) as f32;
+                self.spawn(OneShot { kind: ShotKind::Chime, f0: midi_hz(root - 12.0), ..base });
+            }
+        }
+    }
+
+    fn handle_events(&mut self, snap: &AudioSnapshot) {
+        const KINDS: [AudioEvent; EVENT_COUNT] = [
+            AudioEvent::Jump,
+            AudioEvent::Dash,
+            AudioEvent::Impact,
+            AudioEvent::Shard,
+            AudioEvent::WorldSwitch,
+        ];
+        for (i, kind) in KINDS.iter().enumerate() {
+            let (count, strength) = snap.events[i];
+            if self.events_primed && count != self.last_events[i] {
+                self.trigger(*kind, strength);
+            }
+            self.last_events[i] = count;
+        }
+        self.events_primed = true;
+    }
+
+    /// Per control block: smooth the controls, update filter coefficients, run the BGM clock.
+    fn control(&mut self, snap: &AudioSnapshot, block: usize) {
+        let p = self.params;
+        let rate = SAMPLE_RATE / block as f32;
+        let block_dt = block as f32 / SAMPLE_RATE;
+        self.speed_s += (snap.speed.max(0.0) - self.speed_s) * smooth_k(0.08, rate);
+        let grounded = if snap.grounded { 1.0 } else { 0.0 };
+        self.grounded_s += (grounded - self.grounded_s) * smooth_k(0.06, rate);
+        self.charge_s += (snap.charge.clamp(0.0, 1.0) - self.charge_s) * smooth_k(0.05, rate);
+        let gate = if snap.charge > 0.01 { 1.0 } else { 0.0 };
+        self.charge_gate_s += (gate - self.charge_gate_s) * smooth_k(0.03, rate);
+        self.tod_s += (snap.tod.clamp(0.0, 4.0) - self.tod_s) * smooth_k(0.5, rate);
+        // the game already smooths the probe (0.45 s); this only removes zipper steps
+        let enclosure = if snap.enclosure.is_finite() { snap.enclosure.clamp(0.0, 1.0) } else { 0.0 };
+        let room = if snap.room_size.is_finite() { snap.room_size.clamp(0.0, 1.0) } else { 0.5 };
+        self.enclosure_s += (enclosure - self.enclosure_s) * smooth_k(0.15, rate);
+        self.room_s += (room - self.room_s) * smooth_k(0.15, rate);
+        // BGM low-pass: log-interpolated from fully open toward cave_bgm_lpf_hz
+        let lp_open = CAVE_LPF_OPEN_HZ.ln();
+        let lp_cave = p.cave_bgm_lpf_hz.clamp(20.0, CAVE_LPF_OPEN_HZ).ln();
+        self.cave_c = SvfCoef::new((lp_open + (lp_cave - lp_open) * self.enclosure_s).exp(), 0.6);
+        let (vol_target, vol_time) = if snap.muted {
+            (0.0, 0.05)
+        } else if !snap.focused {
+            (0.0, 0.3)
+        } else {
+            (1.0, 0.3)
+        };
+        self.master_vol += (vol_target - self.master_vol) * smooth_k(vol_time, rate);
+        for (i, g) in self.part_gain.iter_mut().enumerate() {
+            let target = if snap.mix_mute & (1 << i) != 0 { 0.0 } else { 1.0 };
+            *g += (target - *g) * smooth_k(0.03, rate);
+        }
+
+        // Rolling: band-pass follows the speed (log)
+        let sp = self.speed_s;
+        let roll_t = ((1.0 + sp / 5.0).ln() / 9f32.ln()).min(1.0);
+        self.roll_c = SvfCoef::new(p.roll_freq_lo + (p.roll_freq_hi - p.roll_freq_lo) * roll_t, p.roll_q);
+
+        // Wind: low air + two resonant whistles whose centres wobble slowly and rise with speed
+        let w = self.wind_amount();
+        self.air_c = SvfCoef::new(p.wind_air_lo + (p.wind_air_hi - p.wind_air_lo) * w, 0.7);
+        let pitch = 1.0 + (p.wind_speed_pitch - 1.0) * w;
+        let bases = [(p.wind_w1_freq, p.wind_w1_q), (p.wind_w2_freq, p.wind_w2_q)];
+        for (k, (base, q)) in bases.iter().enumerate() {
+            let wob = self.wobble[k].tick(p.wind_wobble_rate * (1.0 + k as f32 * 0.37), block_dt, &mut self.rng);
+            let f = base * pitch * (1.0 + p.wind_wobble_depth * wob).max(0.2);
+            let off = p.wind_stereo_offset * 0.5;
+            self.whistle_c[k] = [SvfCoef::new(f * (1.0 - off), *q), SvfCoef::new(f * (1.0 + off), *q)];
+        }
+
+        // Charge: resonant LP opens (and resonates) with the charge, pulse accelerates
+        let c = self.charge_s;
+        self.charge_c = SvfCoef::new(
+            p.charge_cutoff_lo + (p.charge_cutoff_hi - p.charge_cutoff_lo) * c.powf(1.5),
+            p.charge_res_lo + (p.charge_res_hi - p.charge_res_lo) * c,
+        );
+
+        // BGM: world switch fades out, swaps the progression, fades back in
+        let switching = snap.world as usize != self.music_world;
+        let target = if switching { 0.0 } else { 1.0 };
+        let t = if switching { 0.25 } else { 1.2 };
+        self.bgm_gain += (target - self.bgm_gain) * smooth_k(t, rate);
+        if switching && self.bgm_gain < 0.01 {
+            self.music_world = (snap.world as usize).min(2);
+            self.step = 0;
+            self.beat_pos = 0.0;
+            self.load_step(0, true);
+        }
+        self.pad_mix = (self.pad_mix + block_dt / p.pad_xfade.max(0.01)).min(1.0);
+        self.lfo = wrap(self.lfo + p.pad_lfo_rate * block_dt);
+        let cut_pts = [p.pad_cut_tod0, p.pad_cut_tod1, p.pad_cut_tod2, p.pad_cut_tod3, p.pad_cut_tod4];
+        let cutoff = tod_curve(self.tod_s, cut_pts) * (1.0 + p.pad_lfo_depth * sine(self.lfo));
+        self.pad_c = SvfCoef::new(cutoff, p.pad_res);
+        self.bass_freq += (self.bass_target - self.bass_freq) * smooth_k(p.bass_glide, rate);
+
+        // Chord clock (beats)
+        let wd = self.worlds[self.music_world];
+        if !wd.steps.is_empty() {
+            self.beat_pos += block_dt * wd.bpm.max(1.0) / 60.0;
+            let beats = wd.steps[self.step % wd.steps.len()].beats.max(0.25);
+            if self.beat_pos >= beats {
+                self.beat_pos -= beats;
+                self.step = (self.step + 1) % wd.steps.len();
+                self.load_step(self.step, false);
+            }
+        }
+    }
+
+    fn wind_amount(&self) -> f32 {
+        let p = &self.params;
+        speed_curve(self.speed_s, p.wind_start_speed, p.wind_full_speed.max(p.wind_start_speed + 1.0))
+    }
+
+    /// Render one block of stereo samples in [-1, 1].
+    pub fn render_stereo(&mut self, snap: &AudioSnapshot, out: &mut [[f32; 2]]) {
+        self.handle_events(snap);
+        let dt = 1.0 / SAMPLE_RATE;
+        self.peak_pre = [0.0; 2];
+        let mut i = 0;
+        while i < out.len() {
+            let n = CONTROL_BLOCK.min(out.len() - i);
+            self.control(snap, n);
+            let p = self.params;
+            let [g_roll, g_wind, g_charge, g_sfx, g_bgm] = self.part_gain;
+
+            // per-block gains
+            let sp = self.speed_s;
+            let roll_gain = self.grounded_s * (sp / 8.0).min(1.0) * p.roll_gain * g_roll;
+            let roll_am_rate = (sp / PI).min(40.0); // ball revolutions per second
+            let w = self.wind_amount();
+            let cave = self.enclosure_s;
+            let wind_gain = p.wind_gain * w.powf(0.7) * g_wind * (1.0 - cave * p.cave_wind_atten).max(0.0);
+            let air_gain = p.wind_air_gain * wind_gain * 2.5;
+            let w_gain = [p.wind_w1_gain * p.wind_w1_q.sqrt(), p.wind_w2_gain * p.wind_w2_q.sqrt()];
+            let c = self.charge_s;
+            let charge_gain = self.charge_gate_s * p.charge_gain * g_charge;
+            let charge_f = p.charge_base_hz * 2f32.powf(p.charge_pitch_rise * c / 12.0);
+            let detune = 2f32.powf(p.charge_detune / 1200.0);
+            let pulse_rate = p.charge_pulse_lo + (p.charge_pulse_hi - p.charge_pulse_lo) * c;
+            let shimmer = smoothstep(0.75, 1.0, c) * p.charge_shimmer_gain;
+            let rev_pts = [p.rev_tod0, p.rev_tod1, p.rev_tod2, p.rev_tod3, p.rev_tod4];
+            let reverb_send = tod_curve(self.tod_s, rev_pts);
+            let bgm = self.bgm_gain * p.bgm_gain * g_bgm;
+            let pad_detune = 2f32.powf(p.pad_detune / 1200.0);
+            let wave_norm = 1.0 / (p.pad_sine + p.pad_tri + p.pad_saw).max(0.3);
+            // bass sounds only under a layer that holds a chord (fades with the crossfade)
+            let sounding = |layer: usize| if self.pad_count[layer] > 0 { 1.0 } else { 0.0 };
+            let bass_level = sounding(self.pad_layer) * self.pad_mix + sounding(1 - self.pad_layer) * (1.0 - self.pad_mix);
+            // enclosed space: extra reverb sends (BGM / SFX), longer + darker + wetter tail.
+            // Delay lengths never change (no pitch wobble); only feedback, damping, wet.
+            let cave_bgm_send = cave * p.cave_bgm_reverb_add;
+            let cave_sfx_send = cave * p.cave_sfx_reverb_add;
+            let room_base = p.reverb_room.clamp(0.0, 0.97);
+            let room_add = p.cave_feedback_add.max(0.0) * cave * (0.35 + 0.65 * self.room_s);
+            let room = (room_base + room_add).min(REVERB_FEEDBACK_CAP.max(room_base));
+            let damp = (p.reverb_damp + p.cave_damping_shift * cave).clamp(0.0, 0.95);
+            let wet = p.reverb_wet * (1.0 + cave * p.cave_reverb_wet_boost.max(0.0));
+
+            for frame in out[i..i + n].iter_mut() {
+                let mut l = 0.0f32;
+                let mut r = 0.0f32;
+                let mut delay_send = 0.0f32;
+                let mut rev_send = 0.0f32;
+                // added in enclosed spaces, not scaled by the time-of-day send curve
+                let mut cave_send = 0.0f32;
+
+                // --- rolling (brown noise -> BP, AM at the rotation rate) ---
+                if roll_gain > 1e-5 {
+                    self.brown = (self.brown + 0.02 * self.rng.white()) / 1.02;
+                    self.roll_am = wrap(self.roll_am + roll_am_rate * dt);
+                    let (_, bp, _) = self.roll_svf.tick(self.brown * 3.5, &self.roll_c);
+                    let roll = bp * roll_gain * (1.0 + p.roll_am_depth * sine(self.roll_am));
+                    l += roll;
+                    r += roll;
+                    cave_send += roll * cave_sfx_send;
+                }
+
+                // --- wind: low air + two resonant whistles (stereo) ---
+                if wind_gain > 1e-5 {
+                    let (air, _, _) = self.air_svf.tick(self.rng.white(), &self.air_c);
+                    let mut wl = air * air_gain;
+                    let mut wr = air * air_gain;
+                    for k in 0..2 {
+                        let nl = self.rng.white();
+                        let nr = self.rng.white();
+                        wl += self.whistle_svf[k][0].band(nl, &self.whistle_c[k][0]) * w_gain[k] * wind_gain;
+                        wr += self.whistle_svf[k][1].band(nr, &self.whistle_c[k][1]) * w_gain[k] * wind_gain;
+                    }
+                    let mid = (wl + wr) * 0.5;
+                    let side = (wl - wr) * 0.5 * p.wind_width;
+                    l += mid + side;
+                    r += mid - side;
+                }
+
+                // --- charge: sub + detuned root saws + fifth -> resonant LP, pulsing ---
+                if charge_gain > 1e-5 {
+                    let incs = [charge_f * 0.5, charge_f * detune, charge_f / detune, charge_f * 1.5];
+                    for (ph, inc) in self.charge_ph.iter_mut().zip(incs.iter()) {
+                        *ph = wrap(*ph + inc * dt);
+                    }
+                    let x = sine(self.charge_ph[0]) * p.charge_sub_gain
+                        + 0.5 * (saw(self.charge_ph[1], incs[1] * dt) + saw(self.charge_ph[2], incs[2] * dt))
+                        + tri(self.charge_ph[3]) * p.charge_fifth_gain;
+                    let (lp, _, _) = self.charge_svf.tick(x * 0.5, &self.charge_c);
+                    self.charge_pulse = wrap(self.charge_pulse + pulse_rate * dt);
+                    let pulse = 1.0 - p.charge_pulse_depth * (0.5 + 0.5 * sine(self.charge_pulse));
+                    let mut s = lp * pulse;
+                    if shimmer > 1e-4 {
+                        let (_, _, hp) = self.shimmer_svf.tick(self.rng.white(), &SvfCoef::new(6000.0, 0.7));
+                        s += (hp * 0.3 + sine(wrap(self.charge_ph[1] * 4.0)) * 0.25) * shimmer;
+                    }
+                    l += s * charge_gain;
+                    r += s * charge_gain;
+                }
+
+                // --- one-shots ---
+                if g_sfx > 1e-5 {
+                    for k in 0..MAX_SHOTS {
+                        if self.shots[k].kind != ShotKind::Off {
+                            let (sl, sr, send) = self.shots[k].tick(&mut self.rng, &p);
+                            l += sl * g_sfx;
+                            r += sr * g_sfx;
+                            delay_send += send * 0.5 * g_sfx;
+                            rev_send += send * g_sfx;
+                            cave_send += (sl + sr) * 0.5 * g_sfx * cave_sfx_send;
+                        }
+                    }
+                }
+
+                // --- BGM: chord pad (2 crossfading layers) + sub bass ---
+                if bgm > 1e-5 {
+                    let mut pl = 0.0f32;
+                    let mut pr = 0.0f32;
+                    for layer in 0..2 {
+                        let lg = if layer == self.pad_layer { self.pad_mix } else { 1.0 - self.pad_mix };
+                        let count = self.pad_count[layer];
+                        if lg < 1e-4 || count == 0 {
+                            continue;
+                        }
+                        for (vi, v) in self.pad[layer].iter_mut().enumerate().take(count) {
+                            let ia = v.freq * pad_detune * dt;
+                            let ib = v.freq / pad_detune * dt;
+                            v.pa = wrap(v.pa + ia);
+                            v.pb = wrap(v.pb + ib);
+                            let osc = |ph: f32, inc: f32| {
+                                sine(ph) * p.pad_sine + tri(ph) * p.pad_tri + saw(ph, inc) * p.pad_saw
+                            };
+                            let x = (osc(v.pa, ia) + osc(v.pb, ib)) * 0.5 * wave_norm * lg;
+                            let spread = if count > 1 { vi as f32 / (count - 1) as f32 * 2.0 - 1.0 } else { 0.0 };
+                            let (gl, gr) = pan_gains(spread * p.pad_width);
+                            pl += x * gl;
+                            pr += x * gr;
+                        }
+                    }
+                    let (fl, _, _) = self.pad_svf[0].tick(pl, &self.pad_c);
+                    let (fr, _, _) = self.pad_svf[1].tick(pr, &self.pad_c);
+                    let (fl, _, _) = self.cave_svf[0].tick(fl, &self.cave_c);
+                    let (fr, _, _) = self.cave_svf[1].tick(fr, &self.cave_c);
+                    let pad_gain = p.pad_gain * bgm;
+                    l += fl * pad_gain;
+                    r += fr * pad_gain;
+                    rev_send += (fl + fr) * pad_gain * p.pad_send;
+                    cave_send += (fl + fr) * pad_gain * cave_bgm_send;
+                    delay_send += (fl + fr) * pad_gain * p.pad_delay_send;
+
+                    self.bass_phase = wrap(self.bass_phase + self.bass_freq * dt);
+                    let bass = (sine(self.bass_phase) + p.bass_harmonic * sine(wrap(self.bass_phase * 2.0)))
+                        * p.bass_gain
+                        * bass_level
+                        * bgm;
+                    l += bass;
+                    r += bass;
+                }
+
+                // --- master bus ---
+                let (dl, dr) = self.delay.tick(delay_send, &p);
+                l += dl * p.delay_mix;
+                r += dr * p.delay_mix;
+                let (rl, rr) = self.reverb.tick((rev_send * reverb_send + cave_send) * 0.06, room, damp);
+                l += rl * wet;
+                r += rr * wet;
+
+                let mut o = [l, r];
+                for (ch, v) in o.iter_mut().enumerate() {
+                    // DC blocker (~20 Hz)
+                    let y = *v - self.dc_x[ch] + 0.9974 * self.dc_y[ch];
+                    self.dc_x[ch] = if v.is_finite() { *v } else { 0.0 };
+                    self.dc_y[ch] = if y.is_finite() { y } else { 0.0 };
+                    let g = self.dc_y[ch] * p.master_gain * self.master_vol;
+                    self.peak_pre[ch] = self.peak_pre[ch].max(g.abs());
+                    *v = (g * p.limiter_drive.max(0.1)).tanh(); // soft limiter, |out| < 1
+                }
+                *frame = o;
+            }
+            i += n;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sound_params::PARAM_INFO;
+
+    fn snap(world: u32, tod: f32) -> AudioSnapshot {
+        AudioSnapshot { world, tod, focused: true, ..Default::default() }
+    }
+
+    fn render(s: &mut AudioSynth, st: &AudioSnapshot, seconds: f32) -> Vec<[f32; 2]> {
+        let mut all = Vec::new();
+        let mut block = [[0.0f32; 2]; 768];
+        for _ in 0..(seconds * SAMPLE_RATE / 768.0) as usize {
+            s.render_stereo(st, &mut block);
+            all.extend_from_slice(&block);
+        }
+        all
+    }
+
+    fn rms(x: &[[f32; 2]]) -> f32 {
+        (x.iter().map(|f| f[0] * f[0] + f[1] * f[1]).sum::<f32>() / (2 * x.len().max(1)) as f32).sqrt()
+    }
+
+    fn assert_clean(out: &[[f32; 2]], what: &str) {
+        for f in out {
+            for v in f {
+                assert!(v.is_finite(), "non-finite sample ({what})");
+                assert!((-1.0..=1.0).contains(v), "out of range {v} ({what})");
+            }
+        }
+    }
+
+    /// Fire everything at once in a busy state.
+    fn stress(s: &mut AudioSynth, world: u32, tod: f32, counter: &mut u32, seconds: f32) -> Vec<[f32; 2]> {
+        let mut st = snap(world, tod);
+        st.speed = 1000.0;
+        st.grounded = true;
+        st.charge = 1.0;
+        *counter += 1;
+        st.events = [(*counter, 1.0), (*counter, 1.0), (*counter, 80.0), (*counter, 4.0), (*counter, world as f32)];
+        render(s, &st, seconds)
+    }
+
+    /// All worlds x all times of day, every SFX fired repeatedly, extreme speed.
+    #[test]
+    fn stays_finite_and_bounded_under_stress() {
+        let mut s = AudioSynth::new();
+        let mut counter = 0u32;
+        for world in 0..3u32 {
+            for tod_i in 0..=8 {
+                let tod = tod_i as f32 * 0.5;
+                for _ in 0..3 {
+                    let out = stress(&mut s, world, tod, &mut counter, 0.4);
+                    assert_clean(&out, &format!("world {world}, tod {tod}"));
+                }
+            }
+        }
+    }
+
+    /// Every parameter at its min and at its max (one at a time, then all together).
+    #[test]
+    fn every_parameter_extreme_is_safe() {
+        let mut counter = 0u32;
+        for (i, info) in PARAM_INFO.iter().enumerate() {
+            for v in [info.min, info.max] {
+                let mut p = DEFAULT_PARAMS;
+                p.set(i, v);
+                let mut s = AudioSynth::new();
+                s.set_params(&p);
+                let out = stress(&mut s, (i % 3) as u32, (i % 5) as f32, &mut counter, 0.15);
+                assert_clean(&out, &format!("{} = {v}", info.name));
+            }
+        }
+        for pick_max in [false, true] {
+            let mut p = DEFAULT_PARAMS;
+            for (i, info) in PARAM_INFO.iter().enumerate() {
+                p.set(i, if pick_max { info.max } else { info.min });
+            }
+            let mut s = AudioSynth::new();
+            s.set_params(&p);
+            for world in 0..3 {
+                let out = stress(&mut s, world, 2.0, &mut counter, 0.5);
+                assert_clean(&out, if pick_max { "all max" } else { "all min" });
+            }
+        }
+    }
+
+    /// Chord data the tool can produce: notes 0 / 127, transpose +-24, 20 / 300 BPM,
+    /// steps far shorter than the crossfade, empty steps, under min / default / max params.
+    #[test]
+    fn extreme_chord_data_is_safe() {
+        use crate::chord_data::ChordStep;
+        const HI: [ChordStep; 3] = [
+            ChordStep { beats: 0.0625, notes: [127, 126, 125, 124, 123, 122], count: 6 },
+            ChordStep { beats: 0.001, notes: [0, 1, 2, 3, 4, 5], count: 6 },
+            ChordStep { beats: 0.0, notes: [0; 6], count: 0 },
+        ];
+        const LO: [ChordStep; 2] = [
+            ChordStep { beats: 0.0625, notes: [0, 7, 12, 127, 64, 60], count: 6 },
+            ChordStep { beats: 64.0, notes: [24, 0, 0, 0, 0, 0], count: 1 },
+        ];
+        let mut counter = 0u32;
+        for (bpm, transpose) in [(20.0, -24i8), (300.0, 24), (300.0, -24), (20.0, 24)] {
+            let bgm = [
+                WorldBgmData { bpm, transpose, steps: &HI },
+                WorldBgmData { bpm, transpose, steps: &LO },
+                WorldBgmData { bpm, transpose, steps: &[] },
+            ];
+            for pick in 0..3 {
+                let mut p = DEFAULT_PARAMS;
+                if pick < 2 {
+                    for (i, info) in PARAM_INFO.iter().enumerate() {
+                        p.set(i, if pick == 1 { info.max } else { info.min });
+                    }
+                }
+                let mut s = AudioSynth::new();
+                s.set_params(&p);
+                s.set_bgm(&bgm);
+                for world in [0u32, 1, 2, 0] {
+                    let out = stress(&mut s, world, 4.0, &mut counter, 0.6);
+                    assert_clean(&out, &format!("bpm {bpm}, transpose {transpose}, params {pick}, world {world}"));
+                }
+            }
+        }
+    }
+
+    /// Fully enclosed huge space with every cave_* parameter at its extremes (and all other
+    /// parameters at min / default / max): no runaway reverb, no NaN / Inf, output in [-1, 1].
+    #[test]
+    fn cave_extremes_are_safe() {
+        let cave_idx: Vec<usize> = (0..PARAM_INFO.len()).filter(|&i| PARAM_INFO[i].group == "cave").collect();
+        assert_eq!(cave_idx.len(), 7);
+        let mut counter = 0u32;
+        for base in 0..3 {
+            for corner in 0..(1u32 << cave_idx.len()).min(16) {
+                let mut p = DEFAULT_PARAMS;
+                if base < 2 {
+                    for (i, info) in PARAM_INFO.iter().enumerate() {
+                        p.set(i, if base == 1 { info.max } else { info.min });
+                    }
+                }
+                for (bit, &i) in cave_idx.iter().enumerate() {
+                    let info = &PARAM_INFO[i];
+                    // corners 0..15 cover every min / max combination of parameters 0..4;
+                    // parameter k >= 4 follows parameter k % 4 (feedback add pairs with wet
+                    // boost, damping shift with the BGM send, so max feedback meets min damping)
+                    let hi = corner & (1 << (bit % 4)) != 0;
+                    p.set(i, if hi { info.max } else { info.min });
+                }
+                let mut s = AudioSynth::new();
+                s.set_params(&p);
+                for (enc, room) in [(1.0, 1.0), (1.0, 0.0), (0.0, 0.5), (1.0, 1.0)] {
+                    let mut st = snap(counter % 3, 4.0);
+                    st.speed = 800.0;
+                    st.grounded = true;
+                    st.charge = 1.0;
+                    st.enclosure = enc;
+                    st.room_size = room;
+                    counter += 1;
+                    st.events = [(counter, 1.0), (counter, 1.0), (counter, 80.0), (counter, 4.0), (counter, 0.0)];
+                    let out = render(&mut s, &st, 0.8);
+                    assert_clean(&out, &format!("base {base}, corner {corner}, enc {enc}, room {room}"));
+                }
+                // let the tail ring out with nothing new: it must decay, not grow
+                let st = AudioSnapshot { enclosure: 1.0, room_size: 1.0, ..snap(0, 4.0) };
+                let mut tail = AudioSynth::new();
+                tail.set_params(&p);
+                let _ = render(&mut tail, &st, 0.5);
+                let a = rms(&render(&mut tail, &st, 2.0));
+                let b = rms(&render(&mut tail, &st, 2.0));
+                assert!(b <= a * 1.5 + 1e-4, "reverb growing: {a} -> {b} (base {base}, corner {corner})");
+            }
+        }
+        // non-finite inputs from a broken probe are ignored
+        let mut s = AudioSynth::new();
+        let st = AudioSnapshot { enclosure: f32::NAN, room_size: f32::INFINITY, ..snap(0, 1.0) };
+        assert_clean(&render(&mut s, &st, 0.5), "NaN enclosure");
+    }
+
+    /// The enclosure audibly changes the space: longer / louder reverb tail after an impact,
+    /// quieter wind.
+    #[test]
+    fn enclosure_changes_reverb_and_wind() {
+        let tail_energy = |enc: f32| {
+            let mut s = AudioSynth::new();
+            let mut st = AudioSnapshot { enclosure: enc, room_size: 0.8, mix_mute: MIX_BGM, ..snap(0, 2.0) };
+            let _ = render(&mut s, &st, 1.0);
+            st.events[AudioEvent::Impact as usize] = (1, 25.0);
+            let out = render(&mut s, &st, 2.0);
+            rms(&out[out.len() / 2..]) // 1..2 s after the hit: reverb only
+        };
+        let (open, cave) = (tail_energy(0.0), tail_energy(1.0));
+        assert!(cave > open * 2.0, "reverb tail open {open} vs enclosed {cave}");
+
+        let wind = |enc: f32| {
+            let mut s = AudioSynth::new();
+            let st = AudioSnapshot { enclosure: enc, speed: 600.0, mix_mute: MIX_BGM | MIX_ROLL, ..snap(0, 2.0) };
+            let _ = render(&mut s, &st, 1.0);
+            rms(&render(&mut s, &st, 1.0))
+        };
+        let (w_open, w_cave) = (wind(0.0), wind(1.0));
+        assert!(w_cave < w_open * 0.8, "wind open {w_open} vs enclosed {w_cave}");
+    }
+
+    #[test]
+    fn mute_fades_to_silence() {
+        let mut s = AudioSynth::new();
+        let mut st = snap(1, 2.0);
+        st.speed = 300.0;
+        st.grounded = true;
+        assert!(rms(&render(&mut s, &st, 2.0)[48_000..]) > 1e-3, "not audible before mute");
+        st.muted = true;
+        let out = render(&mut s, &st, 1.0);
+        let tail = &out[out.len() - 4_800..];
+        assert!(tail.iter().all(|f| f[0].abs() < 1e-4 && f[1].abs() < 1e-4), "mute did not silence");
+        st.muted = false;
+        st.focused = false;
+        let out = render(&mut s, &st, 3.0);
+        assert!(rms(&out[out.len() - 4_800..]) < 1e-4, "focus loss did not silence");
+    }
+
+    /// Firing an event adds clear energy compared to an identical synth without it.
+    #[test]
+    fn events_are_audible() {
+        for i in [0usize, 1, 3] {
+            let mut a = AudioSynth::new();
+            let mut b = AudioSynth::new();
+            let base = snap(0, 1.0);
+            render(&mut a, &base, 0.5);
+            render(&mut b, &base, 0.5);
+            let mut ev = base;
+            ev.events[i] = (1, 1.0);
+            let ra = render(&mut a, &ev, 0.4);
+            let rb = render(&mut b, &base, 0.4);
+            let diff: Vec<[f32; 2]> = ra.iter().zip(rb.iter()).map(|(x, y)| [x[0] - y[0], x[1] - y[1]]).collect();
+            assert!(rms(&diff) > 0.01, "event {i} not audible (diff rms {})", rms(&diff));
+        }
+    }
+
+    /// Solo / mute bits silence a part.
+    #[test]
+    fn mix_mute_silences_parts() {
+        let mut s = AudioSynth::new();
+        let mut st = snap(0, 1.0);
+        st.mix_mute = MIX_ROLL | MIX_WIND | MIX_CHARGE | MIX_SFX | MIX_BGM;
+        st.speed = 500.0;
+        st.grounded = true;
+        st.charge = 1.0;
+        let out = render(&mut s, &st, 2.0);
+        assert!(rms(&out[out.len() - 9_600..]) < 1e-3, "all parts muted but still audible");
+    }
+}

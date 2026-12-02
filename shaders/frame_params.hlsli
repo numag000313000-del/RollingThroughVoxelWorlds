@@ -1,0 +1,87 @@
+// Shared per-frame constants. Must match `FrameParams` in src/d3d12.rs byte-for-byte.
+// Conventions: left-handed world/view (+X right, +Y up, +Z forward),
+// NDC y up (+1 = top of screen), z in [0, 1], pixel (0,0) = top-left.
+// Matrices are column_major (HLSL default) and used as mul(M, v).
+#ifndef FRAME_PARAMS_HLSLI
+#define FRAME_PARAMS_HLSLI
+
+cbuffer FrameParams : register(b0)
+{
+    float4x4 _InvViewProj;
+    float4x4 _PrevViewProj;
+    float4x4 _PrevInvViewProj;
+    float4   _ScreenSize;  // internal res: x w, y h, z 1/w, w 1/h
+    float4   _OutputSize;  // full res:     x w, y h, z 1/w, w 1/h
+    float4   _SunDir;
+    float4   _SkyZenithColor;
+    float4   _SkyHorizonColor;
+    float4   _AbyssFogColor;
+
+    int   _TerrainType;
+    float _VoxelSize;
+    float _MaxDistance;
+    float _LodDistance;
+
+    int   _FractalIterations;
+    int   _FrameIndex;
+    int   _ResetHistory;
+    int   _EnableGI;
+
+    float _GIIntensity;
+    float _FogDensity;
+    float _VolumetricIntensity;
+    float _ShadowSharpness;
+
+    float _SharpenStrength;
+    int   _RenderSky;
+    float _TimeSec;
+    float _FramePad;           // explicit padding: the float4 rows below start where Rust puts them
+
+    // ---- Phase 3a: dynamic objects ----
+    float4 _PlayerPosRadius;   // xyz centre, w radius (0 = hidden)
+    float4 _PlayerState;       // x charge 0..1, y speed ratio, z ball visible (0 = hidden), w energy
+    float4 _PlayerRotQuat;     // ball orientation (x, y, z, w)
+    float4 _ShardBase[4];      // xyz ground pos (beam base), w active
+    float4 _ShardCrystal[4];   // xyz crystal centre
+    float4 _ShardRot[4];       // crystal orientation quaternion
+
+    // ---- Post ----
+    float4 _PostParams;        // x exposure, y speed effect 0..1, z F8 debug view (ENABLE_DEBUG_VIEWS builds)
+    float4 _IrrParams;         // x crossfade weight of the next irradiance volume (t14..t16)
+    float4 _ExposureParams;    // auto exposure: x dt (0 paused), y reset, z reference exposed log2 luminance, w the world's daylight scene log2 (Purkinje)
+};
+
+// Per-pass root constants (4 x 32-bit)
+cbuffer PassParams : register(b1)
+{
+    int  _StepSize;
+    int3 _PassPad;
+};
+
+SamplerState s_LinearClamp : register(s0);
+
+// pixel (0,0) = top-left; ro = near-plane point, rd = unit direction
+void GetPrimaryRayM(uint2 pixel, float4x4 invViewProj, out float3 ro, out float3 rd)
+{
+    float2 uv  = (float2(pixel) + 0.5) * _ScreenSize.zw;
+    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float4 pNear = mul(invViewProj, float4(ndc, 0.0, 1.0)); pNear /= pNear.w;
+    float4 pFar  = mul(invViewProj, float4(ndc, 1.0, 1.0)); pFar  /= pFar.w;
+    ro = pNear.xyz;
+    rd = normalize(pFar.xyz - pNear.xyz);
+}
+
+void GetPrimaryRay(uint2 pixel, out float3 ro, out float3 rd)
+{
+    GetPrimaryRayM(pixel, _InvViewProj, ro, rd);
+}
+
+// world position -> previous-frame uv (top-left origin)
+float2 ReprojectToPrevUv(float3 worldPos)
+{
+    float4 prevClip = mul(_PrevViewProj, float4(worldPos, 1.0));
+    float2 prevNdc  = prevClip.xy / prevClip.w;
+    return float2(prevNdc.x * 0.5 + 0.5, 0.5 - prevNdc.y * 0.5);
+}
+
+#endif

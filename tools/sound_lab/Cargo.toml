@@ -1,0 +1,28 @@
+[package]
+name = "sound_lab"
+version = "0.1.0"
+edition = "2021"
+description = "Live sound-design tool for the BallRolling D3D12 port (shares the game's DSP code)"
+publish = false
+
+# Stand-alone project: the game's Cargo.toml never sees these GUI dependencies.
+[workspace]
+
+[dependencies]
+eframe = "0.37"
+midly = "0.5"
+rfd = "0.18"
+
+# Only what the game's src/audio.rs (waveOut thread) needs
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Media",
+    "Win32_Media_Audio",
+    "Win32_System_Threading",
+]
+
+[profile.release]
+opt-level = 3

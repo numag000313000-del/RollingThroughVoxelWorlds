@@ -1,0 +1,24 @@
+# Build output: the game and tools/sound_lab (target/ at any level)
+target/
+
+# Debugger, linker and log files (the debug build writes d3d12_debug.log next to the exe)
+*.pdb
+*.ilk
+*.map
+*.log
+*.etl
+
+# Compiled shaders outside target/ (dxc test runs)
+*.cso
+
+# Captures and comparison images (not part of the source)
+screenshots/
+
+# Editors / OS
+.vs/
+.vscode/
+.idea/
+*.swp
+*~
+Thumbs.db
+desktop.ini

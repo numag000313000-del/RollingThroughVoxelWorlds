@@ -1,0 +1,40 @@
+[package]
+name = "d3d12_compute_min"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "RollingThroughVoxelWorlds"
+path = "src/main.rs"
+
+[features]
+# Development tools in an optimised build (debug builds always have them): the N / U / T /
+# F7 / F8 keys, the shaders' F8 debug views and the diagnostic window title with the GPU pass
+# times. Not part of the release exe: `cargo build --release --features dev-tools`.
+dev-tools = []
+
+[dependencies.windows]
+version = "0.58"
+features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Graphics_Direct3D",
+    "Win32_Graphics_Direct3D12",
+    "Win32_Graphics_Dxgi",
+    "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
+    "Win32_System_LibraryLoader",
+    "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
+    "Win32_UI_Input",
+    "Win32_UI_Input_KeyboardAndMouse",
+    "Win32_Media",
+    "Win32_Media_Audio",
+]
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true
