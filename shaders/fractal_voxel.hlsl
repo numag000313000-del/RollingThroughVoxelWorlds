@@ -82,7 +82,8 @@ float AirOpenness(float3 p) { return smoothstep(0.10, 0.85, SampleSkyVis(p)); }
 
 static const float SKYVIS_LOOKUP_OFFSET = 0.75; // m along the normal, outside the surface blur
 static const float SKY_AMBIENT_FLOOR = 0.12;    // share of the sky light that always remains
-static const float LOD_REFINE_MAX_STEP = 0.45;  // m per Newton step of an LOD hit
+static const float LOD_SECANT_BAND = 8.0;       // World 2 / 3 LOD: secant steps toward a surface
+static const float LOD_SECANT_MAX = 8.0;        //   within this x eps, at most this x eps long
 static const float LOD_HOLE_PROBE = 0.3;        // m behind a Menger LOD face: air there = a hole
 static const float LOD_HOLE_AO = 0.32;          // AO of a bridged Menger hole
 static const float LOD_HOLE_RING_NEAR = 0.8;    // m along the face: wall probes around a hole
@@ -1013,6 +1014,7 @@ bool TracePrimary(float3 ro, float3 rd, float maxDist, float voxelSize, float lo
 
     float t = 0.0;
     float prevT = 0.0;
+    float prevLodDist = -1.0; // World 2 / 3 LOD: the previous sample's distance (< 0: none yet)
     float lastDist = 1e6;
     float enterBand = voxelSize * 1.45;
     float exitBand  = voxelSize * 2.8;
@@ -1051,6 +1053,56 @@ bool TracePrimary(float3 ro, float3 rd, float maxDist, float voxelSize, float lo
         {
             // Menger: a slightly wider hit shell closes the sub-pixel slits between blocks
             float eps = max(voxelSize * 0.45, t * (mengerLod ? 0.0025 : 0.0022));
+            [branch]
+            if (_TerrainType != 0)
+            {
+                // World 2 / 3 (r24): their fields are scaled (0.26 x the height difference, the
+                // gyroid sum / 0.24; down to ~0.1 of the true distance at the surface), so the
+                // eps shell (eps grows with t) the hit test accepted is metres of air at a
+                // distance: it closed the gaps between facing walls and thickened ridges into
+                // bridges, rings and spikes that came apart on the way in. Only a sign change is a
+                // hit now, put onto the surface itself by two Illinois regula-falsi steps between
+                // the last sample in the air and the first inside (topology as close up). The same
+                // steps as before, but approaching a surface (within LOD_SECANT_BAND x eps, the
+                // distance falling) a ray jumps toward the crossing predicted from its last two
+                // samples (at most LOD_SECANT_MAX x eps): without the shell a grazing ray would
+                // otherwise creep up to the surface in eps steps.
+                if (dist <= 0.0)
+                {
+                    float a = prevT;
+                    float c = t;
+                    float fa = prevLodDist > 0.0 ? prevLodDist : FractalSDF(ro + rd * prevT);
+                    float fc = dist;
+                    [unroll]
+                    for (int r = 0; r < 2; r++)
+                    {
+                        if (fa - fc > 1e-6)
+                        {
+                            float m = a + fa / (fa - fc) * (c - a);
+                            float fm = FractalSDF(ro + rd * m);
+                            if (fm <= 0.0) { c = m; fc = fm; fa *= 0.5; }
+                            else { a = m; fa = fm; fc *= 0.5; }
+                        }
+                    }
+                    float hi = (fa - fc > 1e-6) ? a + fa / (fa - fc) * (c - a) : c;
+                    pos = ro + rd * hi;
+                    hitT = hi;
+                    hitNormal = CalcSDFNormalLod(pos, eps * 1.5, 0.0);
+                    hitCell = int3(floor(pos / voxelSize));
+                    hitVoxel = false;
+                    return true;
+                }
+                float lodStep = max(dist * 0.85, eps);
+                if (prevLodDist > dist && dist < LOD_SECANT_BAND * eps)
+                {
+                    float rate = (prevLodDist - dist) / max(t - prevT, 1e-4);
+                    lodStep = max(lodStep, min(dist / rate * 1.1, eps * LOD_SECANT_MAX));
+                }
+                prevLodDist = dist;
+                prevT = t;
+                t += lodStep;
+                continue;
+            }
             if (dist <= eps)
             {
                 if (dist < -eps && t > prevT)
@@ -1078,26 +1130,6 @@ bool TracePrimary(float3 ro, float3 rd, float maxDist, float voxelSize, float lo
                     // the surface (whiter rims on every corner and hole edge)
                     lodN = SnapToMajorAxis(lodN, rd);
                     t += clamp(FractalSDFLod(pos, lodFade) / max(-dot(rd, lodN), 0.25), -eps, 2.0 * eps);
-                }
-                else
-                {
-                    // The test above accepts any point with SDF <= eps, so the hit would sit on
-                    // discrete shells around the surface (contour bands on the non-metric
-                    // gyroid). Two Newton steps along the ray put it on the surface itself.
-                    // Not at grazing silhouettes (ridge / arch outlines): there a step can jump
-                    // past the ridge onto the terrain behind it (black double outlines). Each
-                    // step is limited to LOD_REFINE_MAX_STEP. (Menger: exact SDF, no steps.)
-                    float graze = abs(dot(rd, lodN));
-                    [unroll]
-                    for (int nr = 0; nr < 2 && _TerrainType != 0 && graze >= 0.18; nr++)
-                    {
-                        float f0 = FractalSDF(ro + rd * t);
-                        float slope = (FractalSDF(ro + rd * (t + eps)) - f0) / eps;
-                        if (slope < -1e-3)
-                        {
-                            t += clamp(-f0 / slope, -LOD_REFINE_MAX_STEP, LOD_REFINE_MAX_STEP);
-                        }
-                    }
                 }
                 pos = ro + rd * t;
                 hitT = t;
