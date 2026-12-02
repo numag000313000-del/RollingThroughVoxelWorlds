@@ -136,9 +136,12 @@ pub struct FrameParams {
     pub firefly_pos: [[f32; 4]; 32],
     /// Layer B: rgb the world's firefly colour, w radius on the terrain
     pub firefly_color_rad: [f32; 4],
+    /// Layer B: per 8 x 4 screen tile (row by row from the top left, 4 per row here) a bit per
+    /// firefly whose light sphere can reach it
+    pub firefly_tile_mask: [[u32; 4]; 8],
 }
 
-const _: () = assert!(size_of::<FrameParams>() == 1536);
+const _: () = assert!(size_of::<FrameParams>() == 1792);
 // The HLSL cbuffer packing (frame_params.hlsli, checked against the dxc reflection dump): the
 // scalar rows and the float4 / array members after them sit at these offsets
 const _: () = {
@@ -155,6 +158,7 @@ const _: () = {
     assert!(offset_of!(FrameParams, dyn_light_color) == 784);
     assert!(offset_of!(FrameParams, firefly_pos) == 912);
     assert!(offset_of!(FrameParams, firefly_color_rad) == 1424);
+    assert!(offset_of!(FrameParams, firefly_tile_mask) == 1440);
 };
 
 /// Intermediate textures. Index into `Targets::tex`.

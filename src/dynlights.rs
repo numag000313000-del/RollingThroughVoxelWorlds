@@ -39,8 +39,13 @@ const LIGHT_VIEW_DIST: f32 = 120.0;
 const POOL: usize = 64;
 /// Uploaded up to this distance from the camera (m; the shader fades them out from 35 m)
 pub const FIREFLY_VIEW_DIST: f32 = 45.0;
-/// Their light on the terrain ends here (m)
+/// Their light on the terrain ends here (m; their glow in the air, FF_HALO_END x FF_HALO_RADIUS
+/// in the shader, 2.5 m, well inside)
 const FIREFLY_RADIUS: f32 = 6.0;
+/// Screen tiles of the firefly masks (CSResolve's FireflyTileMask: 8 x 4 over the frame, row
+/// by row from the top left)
+pub const TILES_X: usize = 8;
+pub const TILES_Y: usize = 4;
 /// Per world: warm amber in the white Menger halls, gold in the canyon, a cool green in the
 /// chalk caves
 const FIREFLY_COLOR: [[f32; 3]; 3] = [[1.0, 0.72, 0.38], [1.0, 0.80, 0.50], [0.50, 1.0, 0.78]];
@@ -155,6 +160,34 @@ fn select_lights(mut cands: Vec<LightCand>, eye: Vec3, frustum: &Frustum) -> Vec
     sort_small(&mut cands, |l| -importance(l));
     cands.truncate(MAX_LIGHTS);
     cands
+}
+
+/// The screen tiles (x0, y0, x1, y1, inclusive) a sphere's projection can touch: the bounding
+/// rectangle of its bounding box's corners in the shader's uv (top-left origin), widened a
+/// hair; every tile while a corner is not in front of the camera, none when it is off screen.
+/// Conservative: every pixel whose ray passes through the sphere lies in these tiles (the box
+/// holds the sphere, and in front of the camera the projection keeps it inside the corners' hull).
+fn sphere_tiles(vp: &Mat4, c: Vec3, r: f32) -> Option<[usize; 4]> {
+    let (mut u0, mut v0, mut u1, mut v1) = (f32::MAX, f32::MAX, f32::MIN, f32::MIN);
+    for k in 0..8 {
+        let s = |bit: usize| if k & bit == 0 { -r } else { r };
+        let p = Vec3::new(c.x + s(1), c.y + s(2), c.z + s(4));
+        let clip = |row: usize| vp.at(row, 0) * p.x + vp.at(row, 1) * p.y + vp.at(row, 2) * p.z + vp.at(row, 3);
+        let w = clip(3);
+        if w <= 1e-4 {
+            return Some([0, 0, TILES_X - 1, TILES_Y - 1]);
+        }
+        let (u, v) = (clip(0) / w * 0.5 + 0.5, 0.5 - clip(1) / w * 0.5);
+        u0 = u0.min(u);
+        u1 = u1.max(u);
+        v0 = v0.min(v);
+        v1 = v1.max(v);
+    }
+    if u1 < 0.0 || v1 < 0.0 || u0 > 1.0 || v0 > 1.0 {
+        return None;
+    }
+    let tile = |t: f32, n: usize| ((t.clamp(0.0, 1.0) * n as f32) as usize).min(n - 1);
+    Some([tile(u0 - 1e-3, TILES_X), tile(v0 - 1e-3, TILES_Y), tile(u1 + 1e-3, TILES_X), tile(v1 + 1e-3, TILES_Y)])
 }
 
 /// Ascending by `key`, stable: an insertion sort (at most POOL items) instead of std's sort,
@@ -380,6 +413,7 @@ impl DynLights {
         params.dyn_light_pos_rad = [[0.0; 4]; MAX_LIGHTS];
         params.dyn_light_color = [[0.0; 4]; MAX_LIGHTS];
         params.firefly_pos = [[0.0; 4]; MAX_FIREFLIES];
+        params.firefly_tile_mask = [[0; 4]; TILES_X * TILES_Y / 4];
 
         // Layer A
         let scale = |c: [f32; 3], k: f32| [c[0] * k, c[1] * k, c[2] * k];
@@ -415,8 +449,21 @@ impl DynLights {
         }
         sort_small(&mut flies, |f| f.0);
         flies.truncate(MAX_FIREFLIES);
+        // each firefly's bit in the screen tiles its light sphere can reach (the shader loops
+        // over those only; its glow ends well inside the sphere)
+        let mut masks = [0u32; TILES_X * TILES_Y];
         for (i, f) in flies.iter().enumerate() {
             params.firefly_pos[i] = f.1;
+            if let Some([x0, y0, x1, y1]) = sphere_tiles(view_proj, Vec3::new(f.1[0], f.1[1], f.1[2]), FIREFLY_RADIUS) {
+                for ty in y0..=y1 {
+                    for m in &mut masks[ty * TILES_X + x0..=ty * TILES_X + x1] {
+                        *m |= 1 << i;
+                    }
+                }
+            }
+        }
+        for (t, m) in masks.iter().enumerate() {
+            params.firefly_tile_mask[t / 4][t % 4] = *m;
         }
         let c = FIREFLY_COLOR[self.world];
         params.firefly_color_rad = [c[0], c[1], c[2], FIREFLY_RADIUS];
@@ -562,6 +609,63 @@ mod tests {
         assert_eq!(params.dyn_light_counts[1], 0);
         d.fill(&mut params, eye, &vp, &shards, 0.0, eye, 0.0, 4.0);
         assert_eq!(params.dyn_light_counts[1], MAX_FIREFLIES as u32);
+    }
+
+    /// Every pixel whose ray (as the shader casts it) passes through a firefly's light sphere
+    /// lies in a tile that carries its bit: the tile masks never cut light off
+    #[test]
+    fn tiles_cover_every_reached_pixel() {
+        let (w, h) = (1440usize, 810usize);
+        let eye = Vec3::new(3.0, 2.0, -5.0);
+        let fwd = Vec3::new(0.3, -0.2, 1.0).normalize();
+        let right = Vec3::UP.cross(fwd).normalize();
+        let up = fwd.cross(right);
+        let vp = view_proj(eye, fwd);
+        let inv = vp.inverse();
+        let xform = |m: &Mat4, p: [f32; 4]| {
+            let r = |row: usize| m.at(row, 0) * p[0] + m.at(row, 1) * p[1] + m.at(row, 2) * p[2] + m.at(row, 3) * p[3];
+            [r(0), r(1), r(2), r(3)]
+        };
+        // the primary rays of every 3rd pixel, with their tile (GetPrimaryRay / FireflyTileMask)
+        let mut rays = Vec::new();
+        for py in (0..h).step_by(3) {
+            for px in (0..w).step_by(3) {
+                let (u, v) = ((px as f32 + 0.5) / w as f32, (py as f32 + 0.5) / h as f32);
+                let ndc = [u * 2.0 - 1.0, 1.0 - v * 2.0];
+                let n = xform(&inv, [ndc[0], ndc[1], 0.0, 1.0]);
+                let f = xform(&inv, [ndc[0], ndc[1], 1.0, 1.0]);
+                let ro = Vec3::new(n[0] / n[3], n[1] / n[3], n[2] / n[3]);
+                let rd = (Vec3::new(f[0] / f[3], f[1] / f[3], f[2] / f[3]) - ro).normalize();
+                let tile = ((u * 8.0) as usize).min(7) + ((v * 4.0) as usize).min(3) * TILES_X;
+                rays.push((ro, rd, tile));
+            }
+        }
+        let r = FIREFLY_RADIUS;
+        let centres = [
+            eye + fwd * 9.0 + right * 3.0,                // near, in view
+            eye + fwd * 25.0 - right * 12.0 + up * 6.0,   // off centre
+            eye + fwd * 44.0,                             // far
+            eye + fwd * 10.0 + right * 14.0,              // past the right edge, light reaching in
+            eye + fwd * 1.0 + up * 2.0,                   // the camera inside the sphere
+            eye - fwd * 3.0 + right * 5.0,                // beside and behind the camera
+        ];
+        for (k, c) in centres.into_iter().enumerate() {
+            let tiles = sphere_tiles(&vp, c, r);
+            let mut reached = 0;
+            for &(ro, rd, tile) in &rays {
+                let t = (c - ro).dot(rd).max(0.0);
+                if (ro + rd * t - c).length() < r {
+                    reached += 1;
+                    let [x0, y0, x1, y1] = tiles.unwrap_or_else(|| panic!("sphere {k}: reaches a pixel, no tiles"));
+                    let (tx, ty) = (tile % TILES_X, tile / TILES_X);
+                    assert!((x0..=x1).contains(&tx) && (y0..=y1).contains(&ty), "sphere {k}: tile {tx},{ty} outside {x0}..{x1}, {y0}..{y1}");
+                }
+            }
+            assert!(reached > 0, "sphere {k} reaches no pixel: the case tests nothing");
+        }
+        // the near, in-view sphere does not cover the whole screen (the masks do cull)
+        let [x0, y0, x1, y1] = sphere_tiles(&vp, eye + fwd * 30.0, r).unwrap();
+        assert!((x1 - x0 + 1) * (y1 - y0 + 1) < TILES_X * TILES_Y / 2);
     }
 
     #[test]

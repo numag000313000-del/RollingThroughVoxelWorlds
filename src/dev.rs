@@ -4,7 +4,8 @@
 //!  N   warp next to the next uncollected shard
 //!  J   look at the next uncollected shard from ~20 m (outside its 12 m pickup range): its
 //!      dynamic light on the ground
-//!  L   dynamic lights off / on (with F7: the same frame with and without them)
+//!  L   dynamic lights: on / off / on without the firefly tile masks (with F7: the same frame
+//!      each way)
 //!  U   drop onto a cave floor below (World 1 Menger halls, World 3 roofed caves)
 //!  T   step the time of day (smooth transition)
 //!  F7  freeze the simulation (camera, ball, time of day) for A/B screenshots
@@ -65,8 +66,9 @@ pub struct Dev {
     pub view: u32,
     /// F7: simulation frozen
     pub paused: bool,
-    /// L: no dynamic lights uploaded
-    pub lights_off: bool,
+    /// L: dynamic lights 0 as usual, 1 none uploaded, 2 every firefly in every screen tile (the
+    /// tile masks off: the same image, or they cut light off)
+    pub lights: u8,
     /// Total floating-origin shift since the world was loaded (title: absolute position)
     origin_offset: Vec3,
     origin_shifts: u32,
@@ -87,7 +89,7 @@ impl Dev {
             next_shard: 0,
             view: 0,
             paused: false,
-            lights_off: false,
+            lights: 0,
             origin_offset: Vec3::ZERO,
             origin_shifts: 0,
             unpack_ms,
@@ -141,7 +143,7 @@ impl Dev {
             ws.set_phase((ws.phase + 1) % TIME_PHASES.len());
         }
         if input.pressed(b'L' as usize) {
-            self.lights_off = !self.lights_off;
+            self.lights = (self.lights + 1) % 3;
         }
         if input.pressed(VK_F7) {
             self.paused = !self.paused;
@@ -240,7 +242,7 @@ impl Dev {
             if audio_ok { "" } else { " | NO AUDIO DEVICE" },
             dyn_counts[0],
             dyn_counts[1],
-            if self.lights_off { " off" } else { "" },
+            ["", " off", " untiled"][self.lights as usize],
         );
         unsafe {
             let _ = SetWindowTextW(hwnd, &HSTRING::from(title));

@@ -662,11 +662,19 @@ fn run() -> Result<()> {
         // lights near the camera (none in open daylight away from the Shards and the ball)
         dyn_lights.update(&ws.field, player.body.pos, sim_dt);
         dyn_lights.fill(&mut params, camera.pos, &view_proj, &ws.shards, time, ball_pos, player.charge_ratio(), ws.tod_progress());
-        // development builds: L turns them off (the same frame with and without, under F7)
+        // development builds: L turns them off, or the firefly tile masks off (under F7 the same
+        // frame each way)
         #[cfg(dev_tools)]
-        if dev.lights_off {
-            params.dyn_light_counts = [0; 4];
-            dyn_lights.counts = [0; 2];
+        match dev.lights {
+            1 => {
+                params.dyn_light_counts = [0; 4];
+                dyn_lights.counts = [0; 2];
+            }
+            2 => {
+                let all = ((1u64 << params.dyn_light_counts[1]) - 1) as u32;
+                params.firefly_tile_mask = [[all; 4]; 8];
+            }
+            _ => {}
         }
         // Irradiance: this frame's chunk of the next time of day's volume (if any) and the
         // cross-fade toward it while the sky changes

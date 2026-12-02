@@ -57,6 +57,7 @@ cbuffer FrameParams : register(b0)
     float4 _DynLightColor[8];  // layer A: rgb linear colour x intensity, w kind (0 Shard, 1 charge)
     float4 _FireflyPos[32];    // layer B: xyz position, w brightness 0..1 (blink x fades)
     float4 _FireflyColorRad;   // layer B: rgb the world's linear colour, w radius on the terrain
+    uint4  _FireflyTileMask[8]; // layer B: per 8 x 4 screen tile (rows from the top left) a bit per firefly reaching it
 };
 
 // Per-pass root constants (4 x 32-bit)
