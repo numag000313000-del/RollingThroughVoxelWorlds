@@ -49,6 +49,14 @@ cbuffer FrameParams : register(b0)
     float4 _PostParams;        // x exposure, y speed effect 0..1, z F8 debug view (ENABLE_DEBUG_VIEWS builds)
     float4 _IrrParams;         // x crossfade weight of the next irradiance volume (t14..t16)
     float4 _ExposureParams;    // auto exposure: x dt (0 paused), y reset, z reference exposed log2 luminance, w the world's daylight scene log2 (Purkinje)
+
+    // ---- Dynamic lights (exp/dynamic-lights; CSResolve, additive, no shadows) ----
+    // positions are wrapped by the CPU to the world-repeat copy nearest the camera
+    uint4  _DynLightCounts;    // x layer A lights (0..8), y fireflies (0..32), z / w 0
+    float4 _DynLightPosRad[8]; // layer A: xyz position, w radius R (the light ends there)
+    float4 _DynLightColor[8];  // layer A: rgb linear colour x intensity, w kind (0 Shard, 1 charge)
+    float4 _FireflyPos[32];    // layer B: xyz position, w brightness 0..1 (blink x fades)
+    float4 _FireflyColorRad;   // layer B: rgb the world's linear colour, w radius on the terrain
 };
 
 // Per-pass root constants (4 x 32-bit)

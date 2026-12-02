@@ -8,6 +8,7 @@ mod audio;
 mod camera;
 mod chord_data;
 mod d3d12;
+mod dynlights;
 #[cfg(dev_tools)]
 mod dev;
 mod dxil;
@@ -295,9 +296,10 @@ fn record_passes(
     r.dispatch(&p.temporal, &[Tex::RawGI, nd[curr], nd[prev], hist[prev]], &[hist[curr]], [0; 4]);
     r.dispatch(&p.atrous, &[hist[curr], nd[curr]], &[Tex::AtrousTemp], [1, 0, 0, 0]);
     r.dispatch(&p.atrous, &[Tex::AtrousTemp, nd[curr]], &[Tex::ShadowFiltered], [2, 0, 0, 0]);
+    // (t4: this frame's normals, for the dynamic lights)
     r.dispatch(
         &p.resolve,
-        &[Tex::DirectAO, Tex::RawGI, Tex::Albedo, Tex::ShadowFiltered],
+        &[Tex::DirectAO, Tex::RawGI, Tex::Albedo, Tex::ShadowFiltered, nd[curr]],
         &[Tex::Resolved],
         [0; 4],
     );
@@ -433,6 +435,8 @@ fn run() -> Result<()> {
     let mut clock = FixedClock::new();
     let mut camera = OrbitCamera::new(player.body.pos);
     let mut contacts: Vec<Contact> = Vec::with_capacity(64);
+    // Additive dynamic lights: the Shards and the charging ball, fireflies in the dark
+    let mut dyn_lights = dynlights::DynLights::new(ws.index);
 
     let mut minimized = false;
     let mut reset_history = true;
@@ -498,6 +502,7 @@ fn run() -> Result<()> {
                 player.respawn(ws.spawn);
                 camera.reset(ws.spawn);
                 probe.reset();
+                dyn_lights.reset(idx);
                 reset_history = true;
                 #[cfg(dev_tools)]
                 dev.world_loaded();
@@ -510,16 +515,18 @@ fn run() -> Result<()> {
             player.respawn(ws.spawn);
             camera.reset(ws.spawn);
             probe.reset();
+            dyn_lights.reset(ws.index);
             reset_history = true;
         }
         // VSync on / off (the next present)
         if frame_input.pressed(b'V' as usize) {
             vsync = !vsync;
         }
-        // Development builds: N / U / T / F7 / F8 (src/dev.rs)
+        // Development builds: N / J / L / U / T / F7 / F8 (src/dev.rs)
         #[cfg(dev_tools)]
         {
             if dev.keys(&frame_input, &mut ws, &mut player, &mut camera, &mut probe) {
+                dyn_lights.reset(ws.index);
                 reset_history = true;
             }
         }
@@ -541,6 +548,7 @@ fn run() -> Result<()> {
                 player.respawn(ws.spawn); // fell out of the world
                 camera.reset(ws.spawn);
                 probe.reset();
+                dyn_lights.reset(ws.index);
             }
         }
         let alpha = clock.alpha();
@@ -650,6 +658,16 @@ fn run() -> Result<()> {
             ae_reference_ev(ws.index, params.sun_dir[1]),
             AE_DAY_SCENE[ws.index.min(2)],
         ];
+        // Dynamic lights: the fireflies drift / respawn around the ball, then this frame's
+        // lights near the camera (none in open daylight away from the Shards and the ball)
+        dyn_lights.update(&ws.field, player.body.pos, sim_dt);
+        dyn_lights.fill(&mut params, camera.pos, &view_proj, &ws.shards, time, ball_pos, player.charge_ratio(), ws.tod_progress());
+        // development builds: L turns them off (the same frame with and without, under F7)
+        #[cfg(dev_tools)]
+        if dev.lights_off {
+            params.dyn_light_counts = [0; 4];
+            dyn_lights.counts = [0; 2];
+        }
         // Irradiance: this frame's chunk of the next time of day's volume (if any) and the
         // cross-fade toward it while the sky changes
         let (irr_chunk, irr_display) = irr_sched.next(ws.phase, sim_dt);
@@ -671,7 +689,7 @@ fn run() -> Result<()> {
 
         // development builds: statistics and the diagnostic title
         #[cfg(dev_tools)]
-        dev.frame_done(hwnd, dt, &renderer, &ws, &player, &camera, &probe, audio.device_ok);
+        dev.frame_done(hwnd, dt, &renderer, &ws, &player, &camera, &probe, audio.device_ok, dyn_lights.counts);
     }
 
     #[cfg(debug_assertions)]
