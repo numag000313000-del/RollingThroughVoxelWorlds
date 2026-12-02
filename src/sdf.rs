@@ -139,6 +139,18 @@ pub fn evaluate(p: Vec3, iterations: i32, terrain: TerrainType) -> f32 {
     }
 }
 
+/// Camera collision (metric_sdf / sphere_cast_surface): central-difference step for the
+/// gradient, and its lower clamp (the canyon's is >= 0.26 everywhere, the gyroid's goes to 0
+/// only far from its surface; the same clamp as the baked distance volume)
+const METRIC_GRAD_H: f32 = 0.05;
+const METRIC_MIN_GRAD: f32 = 0.15;
+/// Sphere cast: step = relax x (distance - radius), clamped (m); bisections of the last step
+const SPHERE_CAST_RELAX: f32 = 0.8;
+const SPHERE_CAST_MIN_STEP: f32 = 0.04;
+const SPHERE_CAST_MAX_STEP: f32 = 0.5;
+const SPHERE_CAST_MAX_STEPS: u32 = 192;
+const SPHERE_CAST_BISECTIONS: u32 = 8;
+
 /// The active terrain field: SDF + voxelization parameters (same as the GPU side).
 #[derive(Clone, Copy, Debug)]
 pub struct Field {
@@ -226,6 +238,75 @@ impl Field {
             self.sdf(p + dz) - self.sdf(p - dz),
         )
         .normalize()
+    }
+
+    /// Gradient of the field (central differences over `h`), unnormalised
+    fn gradient(&self, p: Vec3, h: f32) -> Vec3 {
+        let (dx, dy, dz) = (Vec3::new(h, 0.0, 0.0), Vec3::new(0.0, h, 0.0), Vec3::new(0.0, 0.0, h));
+        Vec3::new(
+            self.sdf(p + dx) - self.sdf(p - dx),
+            self.sdf(p + dy) - self.sdf(p - dy),
+            self.sdf(p + dz) - self.sdf(p - dz),
+        ) * (0.5 / h)
+    }
+
+    /// Metric distance to the continuous surface (camera collision). The canyon and gyroid
+    /// fields are scaled (0.26 x the height difference, the gyroid sum / 0.24), so their raw
+    /// value is not a distance; f / max(|grad f|, METRIC_MIN_GRAD) is, to first order, near
+    /// the surface (underestimates where the gradient is flatter than the clamp). The Menger
+    /// field is metric already (Lipschitz 1) and its creases would shrink a sampled gradient
+    /// and inflate the estimate: used as it is.
+    pub fn metric_sdf(&self, p: Vec3) -> f32 {
+        let d = self.sdf(p);
+        if self.terrain == TerrainType::MengerCathedral {
+            return d;
+        }
+        d / self.gradient(p, METRIC_GRAD_H).length().max(METRIC_MIN_GRAD)
+    }
+
+    /// Unit surface normal of the continuous field at `p` (central differences, h = 5 cm)
+    pub fn surface_normal(&self, p: Vec3) -> Vec3 {
+        let g = self.gradient(p, METRIC_GRAD_H);
+        if g.length() > 1e-6 { g.normalize() } else { Vec3::UP }
+    }
+
+    /// Sphere cast against the continuous surface: from `from` along unit `dir` up to `max`,
+    /// the travel `t` at which a sphere of `radius` first touches it (metric distance of the
+    /// centre = radius), refined by bisection to ~2 mm; None if the whole path is clear,
+    /// Some(0) if the sphere touches already at `from`. Sphere tracing toward the offset
+    /// surface with a relaxed, capped step (the first-order distance can overestimate far
+    /// from the surface) and a minimum step, so grazing paths still advance.
+    pub fn sphere_cast_surface(&self, from: Vec3, dir: Vec3, max: f32, radius: f32) -> Option<f32> {
+        let mut d = self.metric_sdf(from);
+        if d < radius {
+            return Some(0.0);
+        }
+        let mut t = 0.0f32;
+        for _ in 0..SPHERE_CAST_MAX_STEPS {
+            if t >= max {
+                return None;
+            }
+            let step = ((d - radius) * SPHERE_CAST_RELAX).clamp(SPHERE_CAST_MIN_STEP, SPHERE_CAST_MAX_STEP);
+            let next = (t + step).min(max);
+            let d_next = self.metric_sdf(from + dir * next);
+            if d_next < radius {
+                // clear at t, touching at next
+                let (mut lo, mut hi) = (t, next);
+                for _ in 0..SPHERE_CAST_BISECTIONS {
+                    let mid = 0.5 * (lo + hi);
+                    if self.metric_sdf(from + dir * mid) >= radius {
+                        lo = mid;
+                    } else {
+                        hi = mid;
+                    }
+                }
+                return Some(lo);
+            }
+            t = next;
+            d = d_next;
+        }
+        // (step budget spent on a long grazing path: stop where it is known to be clear)
+        Some(t)
     }
 
     pub fn cell_of(&self, p: Vec3) -> [i32; 3] {

@@ -28,11 +28,10 @@ use crate::world::{WorldState, TIME_PHASES};
 /// Number of F8 debug views (0 = off)
 const DEBUG_VIEWS: u32 = 11;
 
-/// Put the ball (and the camera with it) at `target`
+/// Put the ball (and the camera with it, its smoothing reset) at `target`
 fn teleport(target: Vec3, player: &mut Player, camera: &mut OrbitCamera, probe: &mut AcousticProbe) {
-    let delta = target - player.body.pos;
     player.respawn(target);
-    camera.warp(delta);
+    camera.reset(target);
     probe.reset();
 }
 

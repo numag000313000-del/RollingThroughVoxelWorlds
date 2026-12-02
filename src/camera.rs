@@ -1,14 +1,17 @@
 //! Orbit follow camera around the ball.
 //! Based on Cinemachine OrbitalFollow (Sphere, radius 5) + PlayerController dynamic FOV +
 //! `FractalCameraCollision`, adjusted after play-testing:
-//! - the orbit pivot follows the ball instantly (no 1 s Cinemachine lag), so the player can
-//!   look sideways / backwards at any speed; speed is conveyed by FOV and a slight pull-back
-//! - wall avoidance snaps in immediately and recovers smoothly
+//! - the orbit pivot follows the ball instantly in X / Z (no 1 s Cinemachine lag), so the
+//!   player can look sideways / backwards at any speed; speed is conveyed by FOV and a slight
+//!   pull-back. Its height filters out the ball's bounce on the 0.25 m voxel steps.
+//! - wall avoidance: a sphere cast against the continuous SDF (metric distance), so the
+//!   camera glides along slopes instead of stepping with the voxels; the spring arm snaps in
+//!   immediately and eases back out
 //! - near the floor the camera is lifted and slid outward instead of collapsing into the ball
 
 use crate::input::FrameInput;
 use crate::math::{Mat4, Vec3};
-use crate::sdf::Field;
+use crate::sdf::{Field, TerrainType};
 
 const ORBIT_RADIUS: f32 = 5.0;
 /// Extra orbit distance at high speed: log curve 25 -> 1000 m/s gives 5.0 m -> 7.5 m
@@ -21,11 +24,33 @@ const RADIUS_SMOOTH_S: f32 = 0.4;
 const PITCH_MIN_DEG: f32 = -50.0;
 const PITCH_MAX_DEG: f32 = 75.0;
 const PITCH_DEFAULT_DEG: f32 = 17.5;
-/// Pivot = ball centre + this height
+/// Pivot = ball centre + this height. X / Z are locked to the (render-interpolated) ball:
+/// even 0.02 s of lag would trail 1.2 m behind at 60 m/s.
 const PIVOT_HEIGHT: f32 = 0.35;
-/// Pivot smoothing time constant. 0 = locked to the (already render-interpolated) ball;
-/// even 0.02 s would trail 1.2 m behind at 60 m/s.
-const PIVOT_SMOOTH_S: f32 = 0.0;
+/// Pivot height filter against the ball's bounce on the voxel stair steps (a few cm, at
+/// ~10-20 Hz on a slope): this time constant (s) for small gaps, tightened as the gap grows
+/// (tau / (1 + (gap / PIVOT_Y_GAP)^2)), so jumps, falls and fast slopes trail by ~0.1 m at most
+const PIVOT_Y_TAU: f32 = 0.03;
+const PIVOT_Y_GAP: f32 = 0.05;
+/// Ground reference (r23): on a voxelised slope the ball goes down a 0.25 m staircase - it
+/// rolls along a tread, rising above the continuous slope, then drops a step - and the arm,
+/// grazing the slope behind it, turned that into a ~0.5 m in-out saw of the camera. The
+/// pivot height drops the stair-step part of the ball's offset from the continuous surface:
+/// the offset minus its running mean (time constant MEAN_S; the ball rides the stair noses,
+/// on average ~0.15 m above the continuous slope, and the pivot keeps that mean - its
+/// framing and clearance stay what they were). Switched on and off in time, never by place
+/// (a place-based switch stepped the pivot's velocity at a take-off / landing): a weight
+/// ramps (time constant RAMP_S) toward 1 while the ball is on the ground of a floor / slope
+/// (normal y from NORMAL_FROM, full at NORMAL_FULL), toward 0 in the air (the normal and the
+/// mean hold there). Exact over the stair range (KNEE either side), saturating smoothly
+/// beyond it (at most LIMIT). Smooth worlds only: World 1's Menger floors are flat, the
+/// voxels add no stairs there.
+const GROUND_REF_NORMAL_FROM: f32 = 0.55;
+const GROUND_REF_NORMAL_FULL: f32 = 0.75;
+const GROUND_REF_RAMP_S: f32 = 0.1;
+const GROUND_REF_MEAN_S: f32 = 0.6;
+const GROUND_REF_KNEE: f32 = 0.15;
+const GROUND_REF_LIMIT: f32 = 0.25;
 
 // FOV (vertical). PlayerController went linear 60 -> 100 and was pinned at 100 from 50 m/s;
 // now two log segments keep widening up to 1000 m/s.
@@ -56,40 +81,189 @@ fn extra_radius_for_speed(speed: f32) -> f32 {
     SPEED_EXTRA_RADIUS * t.min(1.0)
 }
 
-// Collision
-const CAMERA_RADIUS: f32 = 0.22;
+// Collision (r23): a sphere cast against the continuous SDF in metric distance. It replaced
+// a voxel ray (hit distance on the 0.25 m grid) plus pull-ins of 0.125 m against the raw
+// field (0.26 x height in World 2): a stepped target distance that, snapped in and eased
+// out, sawed the camera back and forth along the World 2 stair slopes.
+/// Camera protection radius (metric): the near plane (0.3 m) plus the corner of a 0.25 m
+/// voxel sticking out of the continuous surface (up to sqrt(3) / 2 x 0.25 = 0.217 m)
+pub const CAMERA_RADIUS: f32 = 0.45;
 const MIN_DISTANCE_FROM_PIVOT: f32 = 0.05;
-const RECOVER_SMOOTH_TIME: f32 = 0.15;
+/// The pivot -> camera path is cast with this radius (the camera's own clearance is checked
+/// separately), or with this share of the pivot's clearance where that is less
+const PATH_RADIUS: f32 = 0.1;
+const START_CLEARANCE_SHARE: f32 = 0.8;
+/// Spring arm: shrinks at once (never left inside geometry), extends at this rate
+/// (1 - exp(-rate dt) per frame: ~80 % of the way back after 0.3 s)
+const ARM_EXTEND_RATE: f32 = 6.0;
+/// While obstructed, extensions smaller than this are ignored (no shimmer along a slope at
+/// low speed or at rest); the free orbit radius is always reached exactly
+const ARM_DEADZONE: f32 = 0.025;
 pub const BALL_RADIUS: f32 = 0.5;
 /// Main.unity Lens NearClipPlane
 pub const NEAR_CLIP: f32 = 0.3;
 /// Keep the camera at least this far from the ball centre (ball + near clip + margin)
 pub const MIN_CAMERA_DIST: f32 = BALL_RADIUS + NEAR_CLIP + 0.35;
-/// Camera height above a floor it has been lifted onto
-const FLOOR_MARGIN: f32 = 0.35;
+/// Camera height above a floor it has been lifted onto (>= CAMERA_RADIUS)
+const FLOOR_MARGIN: f32 = 0.5;
+/// Narrow places where no point of the arm has CAMERA_RADIUS of clearance: the near plane
+/// plus a margin
+const CAMERA_RADIUS_MIN: f32 = NEAR_CLIP + 0.05;
+/// Every near-plane corner (up to 0.46 m from the eye at 60 deg, further than
+/// CAMERA_RADIUS) keeps this metric distance from the continuous surface: more than a
+/// voxel's protrusion (0.217 m), so it is never inside a voxel the renderer draws
+const CORNER_CLEARANCE: f32 = 0.23;
+/// Window aspect for the near plane until the renderer sets it
+const DEFAULT_ASPECT: f32 = 16.0 / 9.0;
+/// Backward clearance search: steps (m), their budget, bisections of the last one
+const BACK_MIN_STEP: f32 = 0.04;
+const BACK_MAX_STEP: f32 = 0.5;
+const BACK_MAX_STEPS: u32 = 192;
+const BACK_BISECTIONS: u32 = 8;
 
-/// Unity `Mathf.SmoothDamp` (maxSpeed = infinity).
-pub fn smooth_damp(current: f32, target: f32, velocity: &mut f32, smooth_time: f32, dt: f32) -> f32 {
-    let st = smooth_time.max(0.0001);
-    let omega = 2.0 / st;
-    let x = omega * dt;
-    let exp = 1.0 / (1.0 + x + 0.48 * x * x + 0.235 * x * x * x);
-    let change = current - target;
-    let temp = (*velocity + omega * change) * dt;
-    *velocity = (*velocity - omega * temp) * exp;
-    let mut out = target + (change + temp) * exp;
-    if (target - current > 0.0) == (out > target) {
-        out = target;
-        *velocity = if dt > 0.0 { (out - target) / dt } else { 0.0 };
+fn smoothstep(e0: f32, e1: f32, x: f32) -> f32 {
+    let t = ((x - e0) / (e1 - e0)).clamp(0.0, 1.0);
+    t * t * (3.0 - 2.0 * t)
+}
+
+/// The stair-range offset: identity up to +-KNEE, then a smooth (C1) saturation toward
+/// +-LIMIT, so the pivot never moves against the ball
+fn soft_clamp(e: f32) -> f32 {
+    let over = e.abs() - GROUND_REF_KNEE;
+    if over <= 0.0 {
+        return e;
     }
-    out
+    let room = GROUND_REF_LIMIT - GROUND_REF_KNEE;
+    e.signum() * (GROUND_REF_KNEE + room * (over / room).tanh())
+}
+
+/// The pivot's ground reference (see GROUND_REF_*): the stair-step part of the ball's
+/// vertical offset from the continuous surface (its metric clearance beyond its radius,
+/// minus the running mean of that, over the ground normal's y), weighted in time. Positive
+/// on a voxel tread rising above the slope.
+#[derive(Clone, Copy, Debug)]
+struct GroundRef {
+    weight: f32,
+    /// Ground normal y (held while airborne; < 0: unset)
+    ny: f32,
+    /// Running mean of the clearance offset (held while airborne)
+    mean: f32,
+}
+
+impl GroundRef {
+    const fn new() -> Self {
+        GroundRef { weight: 0.0, ny: -1.0, mean: 0.0 }
+    }
+
+    fn offset(&mut self, field: &Field, ball: Vec3, grounded: bool, dt: f32) -> f32 {
+        if field.terrain == TerrainType::MengerCathedral {
+            return 0.0;
+        }
+        let e = field.metric_sdf(ball) - BALL_RADIUS;
+        // (after a reset: everything at once)
+        let fresh = self.ny < 0.0;
+        if grounded || fresh {
+            self.ny = field.surface_normal(ball).y;
+            self.mean = if fresh { e } else { self.mean + (e - self.mean) * exp_blend(dt, GROUND_REF_MEAN_S) };
+        }
+        let target = if grounded { smoothstep(GROUND_REF_NORMAL_FROM, GROUND_REF_NORMAL_FULL, self.ny) } else { 0.0 };
+        self.weight = if fresh { target } else { self.weight + (target - self.weight) * exp_blend(dt, GROUND_REF_RAMP_S) };
+        if self.weight < 1e-3 {
+            return 0.0;
+        }
+        self.weight * soft_clamp(e - self.mean) / self.ny.max(GROUND_REF_NORMAL_FROM)
+    }
 }
 
 fn exp_blend(dt: f32, time_constant: f32) -> f32 {
     if time_constant <= 0.0 {
         1.0
     } else {
-        1.0 - (-dt / time_constant).exp()
+        1.0 - (-dt.max(0.0) / time_constant).exp()
+    }
+}
+
+/// Corners of the near plane of a camera at `pos` looking along `forward`; `view`: vertical
+/// FOV (deg) and aspect
+fn near_plane_corners(pos: Vec3, forward: Vec3, view: (f32, f32)) -> [Vec3; 4] {
+    let r = Vec3::UP.cross(forward);
+    let right = if r.length() > 1e-4 { r.normalize() } else { Vec3::new(1.0, 0.0, 0.0) };
+    let up = forward.cross(right);
+    let hh = NEAR_CLIP * (view.0 * 0.5).to_radians().tan();
+    let (x, y) = (right * (hh * view.1), up * hh);
+    let c = pos + forward * NEAR_CLIP;
+    [c + x + y, c - x + y, c + x - y, c - x - y]
+}
+
+/// Back from `from + dir * t_end` toward `from`: the largest t in [0, t_end] where
+/// `deficit` (the clearance missing there, <= 0: clear) is satisfied, bisected to ~2 mm;
+/// None if nowhere. Steps back by the missing clearance (a metric distance changes by at
+/// most the step), so no clear stretch is skipped.
+fn last_clear(from: Vec3, dir: Vec3, t_end: f32, deficit: impl Fn(Vec3) -> f32) -> Option<f32> {
+    let mut t = t_end.max(0.0);
+    let mut d = deficit(from + dir * t);
+    if d <= 0.0 {
+        return Some(t);
+    }
+    for _ in 0..BACK_MAX_STEPS {
+        if t <= 0.0 {
+            return None;
+        }
+        let prev = (t - d.clamp(BACK_MIN_STEP, BACK_MAX_STEP)).max(0.0);
+        let d_prev = deficit(from + dir * prev);
+        if d_prev <= 0.0 {
+            // clear at prev, not at t
+            let (mut lo, mut hi) = (prev, t);
+            for _ in 0..BACK_BISECTIONS {
+                let mid = 0.5 * (lo + hi);
+                if deficit(from + dir * mid) <= 0.0 {
+                    lo = mid;
+                } else {
+                    hi = mid;
+                }
+            }
+            return Some(lo);
+        }
+        t = prev;
+        d = d_prev;
+    }
+    None
+}
+
+/// The camera's distance from the pivot: snaps in at once (a shorter free distance is taken
+/// as it is, also while paused, so the camera is never left inside geometry), eases back out
+/// frame-rate independently. Unset after a reset: the next target is taken as it is.
+#[derive(Clone, Copy, Debug)]
+pub struct SpringArm {
+    dist: f32,
+}
+
+impl SpringArm {
+    pub const fn new() -> Self {
+        SpringArm { dist: -1.0 }
+    }
+
+    pub fn reset(&mut self) {
+        self.dist = -1.0;
+    }
+
+    #[cfg(test)]
+    pub fn dist(&self) -> f32 {
+        self.dist
+    }
+
+    /// `target`: this frame's free distance; `obstructed`: geometry limits it (the dead zone
+    /// applies only then). `dt` 0 (paused): no easing out.
+    pub fn update(&mut self, target: f32, obstructed: bool, dt: f32) -> f32 {
+        if self.dist < 0.0 || target <= self.dist {
+            self.dist = target;
+        } else {
+            let gap = target - self.dist;
+            if !obstructed || gap >= ARM_DEADZONE {
+                self.dist += gap * (1.0 - (-ARM_EXTEND_RATE * dt.max(0.0)).exp());
+            }
+        }
+        self.dist
     }
 }
 
@@ -99,10 +273,15 @@ pub struct OrbitCamera {
     /// Degrees per raw mouse count
     pub sensitivity: f32,
     pub fov_deg: f32,
+    /// Window aspect (width / height) for the near-plane clearance; the main loop sets it
+    pub aspect: f32,
     pivot: Vec3,
+    /// The pivot height's reference to the continuous ground
+    ground: GroundRef,
+    /// Take the next update's pivot as it is (after new / reset)
+    snap: bool,
     radius: f32,
-    current_dist: f32,
-    dist_velocity: f32,
+    arm: SpringArm,
     pub pos: Vec3,
     pub forward: Vec3,
     /// true when the last update had to pull the camera in front of geometry
@@ -119,10 +298,12 @@ impl OrbitCamera {
             pitch_deg: PITCH_DEFAULT_DEG,
             sensitivity: 0.15,
             fov_deg: DEFAULT_FOV,
+            aspect: DEFAULT_ASPECT,
             pivot,
+            ground: GroundRef::new(),
+            snap: true,
             radius: ORBIT_RADIUS,
-            current_dist: -1.0,
-            dist_velocity: 0.0,
+            arm: SpringArm::new(),
             pos: pivot,
             forward: Vec3::new(0.0, 0.0, 1.0),
             obstructed: false,
@@ -146,17 +327,19 @@ impl OrbitCamera {
         Vec3::new(sy, 0.0, cy)
     }
 
-    /// Teleport / floating-origin shift: move everything by `delta`.
+    /// Floating-origin shift: move everything by `delta` (the smoothing state carries on).
     pub fn warp(&mut self, delta: Vec3) {
         self.pivot = self.pivot + delta;
         self.pos = self.pos + delta;
     }
 
-    /// Snap to the ball (world switch / respawn).
+    /// Snap to the ball (start, world switch, respawn, development warps): the pivot height
+    /// and the spring arm take their targets as they are on the next update.
     pub fn reset(&mut self, ball: Vec3) {
         self.pivot = ball + Vec3::new(0.0, PIVOT_HEIGHT, 0.0);
-        self.current_dist = -1.0;
-        self.dist_velocity = 0.0;
+        self.ground = GroundRef::new();
+        self.snap = true;
+        self.arm.reset();
     }
 
     /// The ball would be clipped by the near plane: the renderer hides it instead.
@@ -164,30 +347,49 @@ impl OrbitCamera {
         (self.pos - ball).length() >= BALL_RADIUS + NEAR_CLIP + 0.10
     }
 
-    /// FractalCameraCollision: free distance from `from` along `dir` (up to `max`),
-    /// returning (distance, hit normal if the voxel ray hit something).
-    fn free_distance(field: &Field, from: Vec3, dir: Vec3, max: f32) -> (f32, Option<Vec3>) {
-        let mut dist = max;
-        let mut normal = None;
-        if let Some((hit, n)) = field.raycast_voxel(from, dir, max + CAMERA_RADIUS) {
-            dist = (hit - CAMERA_RADIUS).clamp(MIN_DISTANCE_FROM_PIVOT, max);
-            normal = Some(n);
-        }
-        let mut test = from + dir * dist;
-        for _ in 0..6 {
-            let d = field.sdf(test);
-            if d >= CAMERA_RADIUS {
-                break;
+    /// Free distance from `from` along `dir` (up to `max`) for the camera looking at
+    /// `look_at`, and the surface normal at the camera if geometry limits it. Two parts
+    /// (continuous surface, metric):
+    ///  - the path: a thin sphere cast (PATH_RADIUS, less where `from` itself has less
+    ///    clearance) - the camera never ends up behind a wall;
+    ///  - the camera: back from the end of that path, the furthest point with CAMERA_RADIUS
+    ///    of clearance and every near-plane corner (`view`: FOV, aspect) more than a voxel's
+    ///    protrusion from the surface (where there is none: CAMERA_RADIUS_MIN with the corners,
+    ///    without them, then the path radius).
+    ///
+    /// A single CAMERA_RADIUS-wide cast stopped next to the pivot whenever the ball rolled
+    /// close to a wall or riser the arm runs along, collapsing the camera onto the ball.
+    fn free_distance(field: &Field, from: Vec3, dir: Vec3, max: f32, look_at: Vec3, view: (f32, f32)) -> (f32, Option<Vec3>) {
+        let path_radius = PATH_RADIUS.min(field.metric_sdf(from) * START_CLEARANCE_SHARE);
+        let path_hit = field.sphere_cast_surface(from, dir, max, path_radius);
+        let end = path_hit.unwrap_or(max);
+        // clearance missing at camera position c (<= 0: clear)
+        let deficit = |c: Vec3, radius: f32, corners: bool| {
+            let mut d = radius - field.metric_sdf(c);
+            if corners && d <= 0.0 {
+                let to = look_at - c;
+                let forward = if to.length() > 1e-4 { to.normalize() } else { -dir };
+                for p in near_plane_corners(c, forward, view) {
+                    d = d.max(CORNER_CLEARANCE - field.metric_sdf(p));
+                }
             }
-            let pull = (CAMERA_RADIUS - d).max(field.voxel_size * 0.5);
-            dist = (dist - pull).max(MIN_DISTANCE_FROM_PIVOT);
-            test = from + dir * dist;
-            normal.get_or_insert(Vec3::UP);
+            d
+        };
+        let t = [(CAMERA_RADIUS, true), (CAMERA_RADIUS_MIN, true), (CAMERA_RADIUS_MIN, false), (path_radius, false)]
+            .iter()
+            .find_map(|&(r, corners)| last_clear(from, dir, end, |c| deficit(c, r, corners)))
+            .unwrap_or(0.0);
+        if path_hit.is_none() && t >= max {
+            (max, None)
+        } else {
+            (t.max(MIN_DISTANCE_FROM_PIVOT), Some(field.surface_normal(from + dir * t)))
         }
-        (dist, normal)
     }
 
-    pub fn update(&mut self, input: &FrameInput, ball: Vec3, speed: f32, field: &Field, dt: f32) {
+    /// One frame: `ball` render position, `speed` (FOV / pull-back), `grounded`: the ball is in
+    /// contact with the ground (the pivot's ground reference), `dt` the simulation step (0
+    /// while paused: no smoothing moves).
+    pub fn update(&mut self, input: &FrameInput, ball: Vec3, speed: f32, grounded: bool, field: &Field, dt: f32) {
         // Pure free orbit: only the mouse rotates the camera (no auto-centring)
         if input.look_active {
             // Look Orbit X gain +1, Look Orbit Y gain -1 (mouse up -> camera lower, view tilts up)
@@ -197,9 +399,17 @@ impl OrbitCamera {
         }
         self.pitch_deg = self.pitch_deg.clamp(PITCH_MIN_DEG, PITCH_MAX_DEG);
 
-        // Pivot follows the ball (practically instantly)
-        let pivot_target = ball + Vec3::new(0.0, PIVOT_HEIGHT, 0.0);
-        self.pivot = self.pivot + (pivot_target - self.pivot) * exp_blend(dt, PIVOT_SMOOTH_S);
+        // Pivot follows the ball: X / Z locked, the height referenced to the continuous ground
+        // (not the voxel stairs) and through the bounce filter
+        let pivot_target = ball + Vec3::new(0.0, PIVOT_HEIGHT - self.ground.offset(field, ball, grounded, dt), 0.0);
+        if self.snap {
+            self.pivot = pivot_target;
+        } else {
+            let gap = pivot_target.y - self.pivot.y;
+            let tau = PIVOT_Y_TAU / (1.0 + (gap / PIVOT_Y_GAP) * (gap / PIVOT_Y_GAP));
+            self.pivot = Vec3::new(pivot_target.x, self.pivot.y + gap * exp_blend(dt, tau), pivot_target.z);
+        }
+        self.snap = false;
         let pivot = self.pivot;
 
         // Speed: dynamic FOV + slight pull-back of the orbit (both log curves)
@@ -210,7 +420,8 @@ impl OrbitCamera {
 
         // Ideal orbit position, then collision
         let dir = self.orbit_dir();
-        let (allowed, hit_normal) = Self::free_distance(field, pivot, dir, self.radius);
+        let view = (self.fov_deg, self.aspect);
+        let (allowed, hit_normal) = Self::free_distance(field, pivot, dir, self.radius, pivot, view);
         let mut target_pos = pivot + dir * allowed;
         self.obstructed = hit_normal.is_some();
         self.floor_lifted = false;
@@ -219,7 +430,11 @@ impl OrbitCamera {
         if self.obstructed && (hit_floor || (target_pos - ball).length() < MIN_CAMERA_DIST) && dir.y < 0.25 {
             // Floor clearance: lift above the floor and slide outward horizontally,
             // so the camera looks up at the ball from outside instead of collapsing into it
-            let floor_y = if hit_floor { target_pos.y - CAMERA_RADIUS * dir.y.abs() } else { target_pos.y };
+            // (the floor point below the stopped sphere: its centre minus the radius along n)
+            let floor_y = match hit_normal {
+                Some(n) if hit_floor => target_pos.y - CAMERA_RADIUS * n.y,
+                _ => target_pos.y,
+            };
             let cam_y = (floor_y + FLOOR_MARGIN).max(target_pos.y);
             let flat = Vec3::new(dir.x, 0.0, dir.z);
             let h = if flat.length() > 1e-3 { flat.normalize() } else { -self.flat_forward() };
@@ -228,27 +443,23 @@ impl OrbitCamera {
             let natural = (self.radius * self.pitch_deg.to_radians().cos()).max(needed);
             let slide_from = Vec3::new(pivot.x, cam_y, pivot.z);
             if field.sdf(slide_from) > 0.0 {
-                let (h_allowed, _) = Self::free_distance(field, slide_from, h, natural);
+                let (h_allowed, _) = Self::free_distance(field, slide_from, h, natural, pivot, view);
                 let slid = slide_from + h * h_allowed;
-                if (slid - ball).length() > (target_pos - ball).length() {
+                // (only a slid position with the narrow-place clearance: where the slide found
+                // none, its start can hug the floor)
+                if field.metric_sdf(slid) >= CAMERA_RADIUS_MIN - 0.002 && (slid - ball).length() > (target_pos - ball).length() {
                     target_pos = slid;
                     self.floor_lifted = true;
                 }
             }
         }
 
-        // Asymmetric smoothing of the distance: snap in, ease back out
+        // Spring arm: snap in, ease back out
         let to = target_pos - pivot;
         let target_dist = to.length().max(MIN_DISTANCE_FROM_PIVOT);
         let dir_now = if to.length() > 1e-4 { to.normalize() } else { dir };
-        if self.current_dist < 0.0 || dt <= 0.0 || target_dist < self.current_dist {
-            self.current_dist = target_dist;
-            self.dist_velocity = 0.0;
-        } else {
-            self.current_dist =
-                smooth_damp(self.current_dist, target_dist, &mut self.dist_velocity, RECOVER_SMOOTH_TIME, dt);
-        }
-        self.pos = pivot + dir_now * self.current_dist;
+        let dist = self.arm.update(target_dist, self.obstructed, dt);
+        self.pos = pivot + dir_now * dist;
 
         // Aim: at the pivot normally. When lifted for a look-up, tilt the view up toward the
         // requested pitch while keeping the ball inside the lower part of the frame.
@@ -309,10 +520,10 @@ mod tests {
         for target_yaw in [90.0f32, 180.0] {
             // turn the mouse until the requested yaw (0.15 deg/count)
             let counts = ((target_yaw - cam.yaw_deg) / cam.sensitivity).round() as i32;
-            cam.update(&input_mouse(counts, 0), ball, 60.0, &field, dt);
+            cam.update(&input_mouse(counts, 0), ball, 60.0, false, &field, dt);
             for _ in 0..90 {
                 ball = ball + Vec3::new(0.0, 0.0, 60.0 * dt); // flying along +Z
-                cam.update(&input_none(), ball, 60.0, &field, dt);
+                cam.update(&input_none(), ball, 60.0, false, &field, dt);
             }
             let pivot_err = (cam.pivot - (ball + Vec3::new(0.0, PIVOT_HEIGHT, 0.0))).length();
             assert!(pivot_err < 0.05, "pivot lags {pivot_err} m at yaw {target_yaw}");
@@ -336,7 +547,7 @@ mod tests {
                 cam.yaw_deg = yaw;
                 cam.pitch_deg = -90.0; // clamped to the limit
                 for _ in 0..60 {
-                    cam.update(&input_none(), ball, 0.0, &field, 1.0 / 60.0);
+                    cam.update(&input_none(), ball, 0.0, true, &field, 1.0 / 60.0);
                 }
                 assert_eq!(cam.pitch_deg, PITCH_MIN_DEG);
                 let dist = (cam.pos - ball).length();
@@ -361,12 +572,352 @@ mod tests {
         assert!(extra_radius_for_speed(500.0) > extra_radius_for_speed(200.0));
     }
 
-    #[test]
-    fn smooth_damp_converges() {
-        let (mut x, mut v) = (0.0f32, 0.0f32);
-        for _ in 0..120 {
-            x = smooth_damp(x, 5.0, &mut v, 0.12, 1.0 / 60.0);
+    // ---- r23: continuous-SDF collision, spring arm, ground-referenced pivot ----
+
+    /// The r22 collision (kept as the baseline): a voxel ray (0.25 m grid hit distance), then
+    /// pull-ins of at least 0.125 m while the raw field (0.26 x height in World 2) < 0.22
+    fn legacy_free_distance(field: &Field, from: Vec3, dir: Vec3, max: f32) -> f32 {
+        const R: f32 = 0.22;
+        let mut dist = max;
+        if let Some((hit, _)) = field.raycast_voxel(from, dir, max + R) {
+            dist = (hit - R).clamp(MIN_DISTANCE_FROM_PIVOT, max);
         }
-        assert!((x - 5.0).abs() < 1e-3);
+        for _ in 0..6 {
+            let d = field.sdf(from + dir * dist);
+            if d >= R {
+                break;
+            }
+            dist = (dist - (R - d).max(field.voxel_size * 0.5)).max(MIN_DISTANCE_FROM_PIVOT);
+        }
+        dist
+    }
+
+    fn xorshift(seed: u32) -> impl FnMut() -> f32 {
+        let mut s = seed;
+        move || {
+            s ^= s << 13;
+            s ^= s >> 17;
+            s ^= s << 5;
+            (s >> 8) as f32 / 16_777_216.0
+        }
+    }
+
+    /// Height of the continuous surface below (x, 60, z)
+    fn surface_y(field: &Field, x: f32, z: f32) -> Option<f32> {
+        let mut y = 60.0f32;
+        while y > -120.0 {
+            if field.sdf(Vec3::new(x, y, z)) <= 0.0 {
+                let (mut lo, mut hi) = (y, y + 0.5);
+                for _ in 0..12 {
+                    let m = 0.5 * (lo + hi);
+                    if field.sdf(Vec3::new(x, m, z)) <= 0.0 { lo = m } else { hi = m }
+                }
+                return Some(hi);
+            }
+            y -= 0.5;
+        }
+        None
+    }
+
+    /// Slopes of 18-32 deg that hold for 8 m downhill: (ball resting there, downhill direction)
+    fn slope_spots(field: &Field, count: usize) -> Vec<(Vec3, Vec3)> {
+        let mut rnd = xorshift(0x9E37_79B9);
+        let mut out = Vec::new();
+        for _ in 0..20_000 {
+            if out.len() == count {
+                break;
+            }
+            let (x, z) = (rnd() * 256.0, rnd() * 256.0);
+            let h = |dx: f32, dz: f32| surface_y(field, x + dx, z + dz);
+            let (Some(c), Some(px), Some(nx), Some(pz), Some(nz)) = (h(0.0, 0.0), h(1.0, 0.0), h(-1.0, 0.0), h(0.0, 1.0), h(0.0, -1.0)) else {
+                continue;
+            };
+            let g = Vec3::new((px - nx) * 0.5, 0.0, (pz - nz) * 0.5);
+            if !(18.0..=32.0).contains(&g.length().atan().to_degrees()) || c < -100.0 {
+                continue;
+            }
+            let down = g.normalize() * -1.0;
+            let steady = (1..=8).all(|k| {
+                let kf = k as f32;
+                h(down.x * kf, down.z * kf).is_some_and(|y| (c - y) / kf > 0.2 && (c - y) / kf < 0.8)
+            });
+            if steady {
+                out.push((Vec3::new(x, c + 1.35, z), down));
+            }
+        }
+        out
+    }
+
+    /// Part 4 (1): on World 2 slopes, the pivot moved downhill in 0.05 m steps (0.85 m above
+    /// the continuous slope), the arm behind it at the default pitch grazing the slope uphill.
+    /// The target distance follows the slope smoothly: far smaller second differences and no
+    /// zigzag, where the voxel ray + 0.125 m pull-ins stepped (the old camera's saw).
+    #[test]
+    fn slope_sweep_target_distance_is_smooth() {
+        let field = Field { terrain: TerrainType::SandstoneCanyon, iterations: 4, voxel_size: 0.25 };
+        let spots = slope_spots(&field, 8);
+        assert_eq!(spots.len(), 8);
+        let (mut new_s, mut old_s) = (Vec::new(), Vec::new());
+        for &(start, down) in &spots {
+            let (sp, cp) = PITCH_DEFAULT_DEG.to_radians().sin_cos();
+            let dir = Vec3::new(-cp * down.x, sp, -cp * down.z);
+            let (mut a, mut b) = (Vec::new(), Vec::new());
+            for k in 0..160 {
+                let (x, z) = (start.x + down.x * k as f32 * 0.05, start.z + down.z * k as f32 * 0.05);
+                let Some(y) = surface_y(&field, x, z) else { continue };
+                let pivot = Vec3::new(x, y, z) + field.surface_normal(Vec3::new(x, y + 0.3, z)) * 0.85;
+                a.push(OrbitCamera::free_distance(&field, pivot, dir, ORBIT_RADIUS, pivot, (DEFAULT_FOV, DEFAULT_ASPECT)).0);
+                b.push(legacy_free_distance(&field, pivot, dir, ORBIT_RADIUS));
+            }
+            new_s.push(a);
+            old_s.push(b);
+        }
+        // (mean |first difference|, mean |second difference|, zigzags, first differences > 0.1 m)
+        let stats = |series: &[Vec<f32>]| {
+            let (mut d1, mut d2, mut zig, mut big, mut n1, mut n2) = (0.0f32, 0.0f32, 0u32, 0u32, 0u32, 0u32);
+            for s in series {
+                for k in 1..s.len() {
+                    let b = s[k] - s[k - 1];
+                    d1 += b.abs();
+                    n1 += 1;
+                    big += (b.abs() > 0.1) as u32;
+                    if k >= 2 {
+                        let a = s[k - 1] - s[k - 2];
+                        d2 += (b - a).abs();
+                        n2 += 1;
+                        zig += (a.abs() > 0.005 && b.abs() > 0.005 && a.signum() != b.signum()) as u32;
+                    }
+                }
+            }
+            (d1 / n1 as f32, d2 / n2 as f32, zig, big)
+        };
+        let (n1, n2, nz, nb) = stats(&new_s);
+        let (o1, o2, oz, ob) = stats(&old_s);
+        eprintln!(
+            "0.05 m sweep: |d| mean new {:.1} / old {:.1} mm, |d2| mean new {:.1} / old {:.1} mm, zigzags new {nz} / old {oz}, steps > 0.1 m new {nb} / old {ob}",
+            n1 * 1000.0, o1 * 1000.0, n2 * 1000.0, o2 * 1000.0
+        );
+        assert!(oz >= 20, "baseline did not saw ({oz} zigzags): the sweep misses the slopes");
+        assert!(nz * 10 <= oz, "zigzags: new {nz}, old {oz}");
+        assert!(n2 < o2 * 0.4, "second differences: new {n2}, old {o2}");
+        assert!(n1 < o1 && nb < ob, "first differences: new {n1} ({nb} > 0.1 m), old {o1} ({ob})");
+    }
+
+    /// Ball spots on the ground all over a world (any floor: tops, halls, caves, under arches)
+    fn ground_spots(field: &Field, count: usize, seed: u32) -> Vec<Vec3> {
+        let mut rnd = xorshift(seed);
+        let mut out = Vec::new();
+        let mut cs = Vec::new();
+        while out.len() < count {
+            let (x, z) = (rnd() * 256.0, rnd() * 256.0);
+            let mut y = 40.0 - rnd() * 140.0;
+            if field.sdf(Vec3::new(x, y, z)) <= 0.0 {
+                continue;
+            }
+            while y > -125.0 && field.sdf(Vec3::new(x, y, z)) > 0.0 {
+                y -= 0.25;
+            }
+            let ball = Vec3::new(x, y + 0.8, z);
+            field.sphere_contacts(ball, BALL_RADIUS * 0.9, &mut cs);
+            if y > -125.0 && field.sdf(ball) > 0.0 && cs.is_empty() {
+                out.push(ball);
+            }
+        }
+        out
+    }
+
+    /// Near-plane sample points (corners, edge midpoints, centre) at a 16:9 aspect
+    fn near_plane_points(pos: Vec3, forward: Vec3, fov_deg: f32) -> Vec<Vec3> {
+        let right = Vec3::UP.cross(forward).normalize();
+        let up = forward.cross(right);
+        let hh = NEAR_CLIP * (fov_deg * 0.5).to_radians().tan();
+        let hw = hh * 16.0 / 9.0;
+        let c = pos + forward * NEAR_CLIP;
+        let mut v = Vec::new();
+        for sy in [-1.0f32, 0.0, 1.0] {
+            for sx in [-1.0f32, 0.0, 1.0] {
+                v.push(c + right * (sx * hw) + up * (sy * hh));
+            }
+        }
+        v
+    }
+
+    /// Part 4 (2): cameras aimed every way from balls all over each world - on floors, in
+    /// halls / caves / under arches, and pushed against the nearest wall. The camera keeps
+    /// CAMERA_RADIUS_MIN (near clip + 5 cm) of metric clearance wherever the pivot itself has
+    /// that, is never in a solid voxel, and no point of its near plane is either.
+    #[test]
+    fn camera_stays_clear_of_voxels_and_surfaces() {
+        for (terrain, seed) in [(TerrainType::MengerCathedral, 11u32), (TerrainType::SandstoneCanyon, 22), (TerrainType::GyroidCavern, 33)] {
+            let field = Field { terrain, iterations: 4, voxel_size: 0.25 };
+            let mut balls = ground_spots(&field, 30, seed);
+            // the same balls rolled up against the nearest wall (clearance ~0.55 m)
+            for i in 0..balls.len() {
+                let b = balls[i];
+                let n = field.surface_normal(b);
+                let flat = Vec3::new(-n.x, 0.0, -n.z);
+                if flat.length() < 0.2 {
+                    continue;
+                }
+                let step = flat.normalize() * 0.1;
+                let mut p = b;
+                for _ in 0..60 {
+                    if field.metric_sdf(p + step) < 0.55 {
+                        balls.push(p);
+                        break;
+                    }
+                    p = p + step;
+                }
+            }
+            let (mut checked, mut obstructed) = (0u32, 0u32);
+            for &ball in &balls {
+                for yaw in (0..8).map(|k| k as f32 * 45.0) {
+                    for pitch in [-40.0f32, -10.0, 17.5, 60.0] {
+                        let mut cam = OrbitCamera::new(ball);
+                        cam.yaw_deg = yaw;
+                        cam.pitch_deg = pitch;
+                        cam.update(&input_none(), ball, 0.0, true, &field, 1.0 / 60.0);
+                        cam.update(&input_none(), ball, 0.0, true, &field, 1.0 / 60.0);
+                        checked += 1;
+                        obstructed += cam.obstructed as u32;
+                        let at = format!("{terrain:?} ball {ball:?} yaw {yaw} pitch {pitch}");
+                        if field.metric_sdf(cam.pivot) >= CAMERA_RADIUS_MIN {
+                            let clear = field.metric_sdf(cam.pos);
+                            assert!(clear >= CAMERA_RADIUS_MIN - 0.003, "{at}: clearance {clear}");
+                        }
+                        assert!(!field.is_voxel_solid(field.cell_of(cam.pos)), "{at}: camera in a voxel");
+                        for p in near_plane_points(cam.pos, cam.forward, cam.fov_deg) {
+                            assert!(!field.is_voxel_solid(field.cell_of(p)), "{at}: near plane at {p:?} in a voxel");
+                        }
+                    }
+                }
+            }
+            eprintln!("{terrain:?}: {checked} cameras, {obstructed} obstructed, from {} balls", balls.len());
+            assert!(obstructed * 5 > checked, "{terrain:?}: only {obstructed} of {checked} obstructed");
+        }
+    }
+
+    /// The floating origin moves everything by whole periods of the fields (256 m): the
+    /// collision gives the same distance there
+    #[test]
+    fn collision_is_the_same_across_world_periods() {
+        for (terrain, seed) in [(TerrainType::MengerCathedral, 5u32), (TerrainType::SandstoneCanyon, 6), (TerrainType::GyroidCavern, 7)] {
+            let field = Field { terrain, iterations: 4, voxel_size: 0.25 };
+            let mut rnd = xorshift(seed);
+            for ball in ground_spots(&field, 12, seed) {
+                let a = rnd() * std::f32::consts::TAU;
+                let dir = Vec3::new(a.cos() * 0.9, 0.3, a.sin() * 0.9).normalize();
+                let pivot = ball + Vec3::new(0.0, PIVOT_HEIGHT, 0.0);
+                let view = (DEFAULT_FOV, DEFAULT_ASPECT);
+                let here = OrbitCamera::free_distance(&field, pivot, dir, ORBIT_RADIUS, pivot, view).0;
+                for shift in [Vec3::new(256.0, 0.0, 0.0), Vec3::new(-512.0, 0.0, 256.0)] {
+                    let there = OrbitCamera::free_distance(&field, pivot + shift, dir, ORBIT_RADIUS, pivot + shift, view).0;
+                    assert!((here - there).abs() < 0.01, "{terrain:?} {pivot:?} + {shift:?}: {here} vs {there}");
+                }
+            }
+        }
+    }
+
+    /// Part 4 (3): the spring arm snaps in, eases out (~80 % after 0.3 s), frame-rate
+    /// independent, ignores tiny extensions only while obstructed, takes the target as it is
+    /// after a reset, and does not ease out while paused (dt 0; it still snaps in)
+    #[test]
+    fn spring_arm_is_asymmetric_and_frame_rate_independent() {
+        let mut arm = SpringArm::new();
+        assert_eq!(arm.update(5.0, false, 1.0 / 60.0), 5.0, "first target taken as it is");
+        assert_eq!(arm.update(2.0, true, 1.0 / 60.0), 2.0, "shrink: at once");
+        let ease = |fps: f32, seconds: f32| {
+            let mut a = SpringArm::new();
+            a.update(2.0, true, 0.0);
+            for _ in 0..(seconds * fps).round() as usize {
+                a.update(5.0, false, 1.0 / fps);
+            }
+            a.dist()
+        };
+        let d03 = ease(60.0, 0.3);
+        assert!(d03 > 2.0 + 3.0 * 0.78 && d03 < 2.0 + 3.0 * 0.86, "after 0.3 s: {d03}");
+        assert!((ease(60.0, 0.3) - ease(120.0, 0.3)).abs() < 1e-4, "60 vs 120 FPS: {} / {}", ease(60.0, 0.3), ease(120.0, 0.3));
+        assert!((ease(30.0, 0.5) - ease(144.0, 0.5)).abs() < 0.02, "30 vs 144 FPS");
+        assert!((ease(60.0, 3.0) - 5.0).abs() < 1e-3, "converges to the free radius");
+        // dead zone: only while obstructed
+        let mut a = SpringArm::new();
+        a.update(3.0, true, 0.0);
+        assert_eq!(a.update(3.02, true, 1.0 / 60.0), 3.0, "obstructed: 2 cm ignored");
+        assert!(a.update(3.02, false, 1.0 / 60.0) > 3.0, "free: no dead zone");
+        // paused: no easing out, still snapping in
+        let mut a = SpringArm::new();
+        a.update(2.0, true, 0.0);
+        assert_eq!(a.update(5.0, false, 0.0), 2.0, "dt 0: unchanged");
+        assert_eq!(a.update(1.5, true, 0.0), 1.5, "dt 0: still snaps in");
+        // reset: the next target as it is
+        a.reset();
+        assert_eq!(a.update(4.5, false, 1.0 / 60.0), 4.5);
+    }
+
+    /// Camera level: a reset takes the free distance at once; paused (dt 0) with nothing
+    /// moving leaves the camera where it is
+    #[test]
+    fn camera_reset_is_immediate_and_pause_holds() {
+        let (field, ball) = ball_on_floor(TerrainType::SandstoneCanyon);
+        let mut cam = OrbitCamera::new(ball);
+        cam.update(&input_none(), ball, 0.0, true, &field, 1.0 / 60.0);
+        let free = OrbitCamera::free_distance(&field, cam.pivot, cam.orbit_dir(), cam.radius, cam.pivot, (cam.fov_deg, cam.aspect)).0;
+        assert!((cam.arm.dist() - free).abs() < 1e-4, "first frame: arm {} free {free}", cam.arm.dist());
+        // pull the arm in (a wall moved in front), then reset: back to the free distance at once
+        cam.arm.update(0.5, true, 1.0 / 60.0);
+        cam.reset(ball);
+        cam.update(&input_none(), ball, 0.0, true, &field, 1.0 / 60.0);
+        assert!((cam.arm.dist() - free).abs() < 1e-4, "after reset: arm {} free {free}", cam.arm.dist());
+        let (pos, pivot) = (cam.pos, cam.pivot);
+        for _ in 0..10 {
+            cam.update(&input_none(), ball, 0.0, true, &field, 0.0);
+        }
+        assert!((cam.pos - pos).length() < 1e-5 && (cam.pivot - pivot).length() < 1e-5, "paused camera moved");
+    }
+
+    /// Part 3: a ball rolling down World 2 slopes on its own (the voxel staircase: along a
+    /// tread, then a 0.25 m drop): the pivot height jitters (against its 0.3 s mean) far less
+    /// than the ball's, which the old camera followed 1:1
+    #[test]
+    fn pivot_rides_the_continuous_slope() {
+        use crate::physics::FixedClock;
+        use crate::player::{ControlInput, Player};
+        let field = Field { terrain: TerrainType::SandstoneCanyon, iterations: 4, voxel_size: 0.25 };
+        let (mut ball_hp, mut pivot_hp) = (0.0f32, 0.0f32);
+        let mut frames = 0u32;
+        for (start, down) in slope_spots(&field, 4) {
+            let mut player = Player::new(start);
+            let mut cam = OrbitCamera::new(start);
+            cam.yaw_deg = down.x.atan2(down.z).to_degrees();
+            let mut clock = FixedClock::new();
+            let mut cs = Vec::new();
+            let dt = 1.0 / 60.0;
+            let mut rows = Vec::new();
+            for _ in 0..180 {
+                player.set_input(ControlInput::default());
+                for _ in 0..clock.advance(dt) {
+                    player.fixed_step(down, &field, &mut cs);
+                }
+                let ball = player.render_pos(clock.alpha());
+                cam.update(&input_none(), ball, player.speed(), player.effectively_grounded, &field, dt);
+                rows.push((player.effectively_grounded, ball.y, cam.pivot.y));
+            }
+            const W: usize = 9;
+            for i in 30 + W..rows.len() - W {
+                let win = &rows[i - W..=i + W];
+                if !win.iter().all(|r| r.0) {
+                    continue;
+                }
+                let k = win.len() as f32;
+                let (mb, mp) = (win.iter().map(|r| r.1).sum::<f32>() / k, win.iter().map(|r| r.2).sum::<f32>() / k);
+                ball_hp += (rows[i].1 - mb).powi(2);
+                pivot_hp += (rows[i].2 - mp).powi(2);
+                frames += 1;
+            }
+        }
+        let (b, p) = ((ball_hp / frames as f32).sqrt(), (pivot_hp / frames as f32).sqrt());
+        eprintln!("height jitter vs 0.3 s mean over {frames} frames: ball {:.1} mm, pivot {:.1} mm", b * 1000.0, p * 1000.0);
+        assert!(frames > 300 && b > 0.01, "the ball did not roll the stairs ({frames} frames, {b} m)");
+        assert!(p < b * 0.6, "pivot {p} vs ball {b}");
     }
 }

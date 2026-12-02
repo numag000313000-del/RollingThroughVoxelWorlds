@@ -595,7 +595,8 @@ fn run() -> Result<()> {
         let ball_pos = player.render_pos(alpha);
         let ball_rot: Quat = player.render_rot(alpha);
         let visual_speed = player.speed();
-        camera.update(&frame_input, ball_pos, visual_speed, &ws.field, sim_dt);
+        camera.aspect = renderer.out_w as f32 / renderer.out_h.max(1) as f32;
+        camera.update(&frame_input, ball_pos, visual_speed, player.effectively_grounded, &ws.field, sim_dt);
         speed_fx += (speed_fx_for(visual_speed) - speed_fx) * (1.0 - (-dt / SPEED_FX_SMOOTH_S).exp());
 
         let aspect = renderer.out_w as f32 / renderer.out_h as f32;
