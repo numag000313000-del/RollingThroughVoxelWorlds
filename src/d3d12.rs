@@ -130,9 +130,27 @@ pub struct FrameParams {
     pub dyn_light_pos_rad: [[f32; 4]; 8],
     /// rgb linear colour x intensity, w 0
     pub dyn_light_color: [[f32; 4]; 8],
-    /// Lights in use (0..8; 0 skips them all). The struct ends here: 900 bytes used, padded to
-    /// 1024 by the 256-byte alignment (the 8 lights do not fit in v1.0.0's 768)
+    /// Lights in use (0..8; 0 skips them all)
     pub dyn_light_count: u32,
+    /// Completes the row: HLSL starts the float4 below at 912, repr(C) would put it at 900
+    pub _dyn_pad: [u32; 3],
+
+    // ---- Dreamy look (src/look.rs; exp/dreamy-post). All zero = the v1.1.0 image ----
+    /// CSToneMap: x narrow-band soft focus weight, y depth-linked wide-band weight (far), z its
+    /// start (m), w 1 / its distance scale (1/m)
+    pub look_bloom: [f32; 4],
+    /// rgb soft-focus tint - 1 (halation), w CSCAS sharpening fade over bright neighbourhoods
+    pub look_halo: [f32; 4],
+    /// Oklab (a, b) added to the shadows (xy) and to the highlights of their own hue (zw)
+    pub look_split: [f32; 4],
+    /// x chroma gain - 1, y shadow deepening, z grain amplitude (CSCAS), w grade on (> 0.5)
+    pub look_tone: [f32; 4],
+    /// rgb clear-sky tint toward the zenith - 1, w radians per internal pixel (the moon's edge)
+    pub look_sky: [f32; 4],
+    /// rgb open-air fog colour tint - 1, w unused
+    pub look_fog: [f32; 4],
+    /// xyz unit direction of the full moon, w its strength (0: none). The struct ends here: 1024 B
+    pub moon_dir_amt: [f32; 4],
 }
 
 const _: () = assert!(size_of::<FrameParams>() == 1024);
@@ -150,6 +168,13 @@ const _: () = {
     assert!(offset_of!(FrameParams, dyn_light_pos_rad) == 640);
     assert!(offset_of!(FrameParams, dyn_light_color) == 768);
     assert!(offset_of!(FrameParams, dyn_light_count) == 896);
+    assert!(offset_of!(FrameParams, look_bloom) == 912);
+    assert!(offset_of!(FrameParams, look_halo) == 928);
+    assert!(offset_of!(FrameParams, look_split) == 944);
+    assert!(offset_of!(FrameParams, look_tone) == 960);
+    assert!(offset_of!(FrameParams, look_sky) == 976);
+    assert!(offset_of!(FrameParams, look_fog) == 992);
+    assert!(offset_of!(FrameParams, moon_dir_amt) == 1008);
 };
 
 /// Intermediate textures. Index into `Targets::tex`.

@@ -17,6 +17,7 @@ mod gpu_diag;
 mod hud;
 mod input;
 mod irradiance;
+mod look;
 #[cfg(test)]
 mod irradiance_tests;
 #[cfg(test)]
@@ -318,7 +319,14 @@ fn record_passes(
     r.dispatch(&p.bloom_up, &[Tex::Bloom4, Tex::Bloom3], &[Tex::BloomUp3], [0; 4]);
     r.dispatch(&p.bloom_up, &[Tex::BloomUp3, Tex::Bloom2], &[Tex::BloomUp2], [0; 4]);
     r.dispatch(&p.bloom_up, &[Tex::BloomUp2, Tex::Bloom1], &[Tex::BloomUp1], [0; 4]);
-    r.dispatch(&p.tonemap, &[Tex::Resolved, Tex::BloomUp1, ae[curr]], &[Tex::Display], [0; 4]);
+    // (t3..t5: the narrow and wide bands for the optical veil; its distance weight comes in the
+    // resolved alpha)
+    r.dispatch(
+        &p.tonemap,
+        &[Tex::Resolved, Tex::BloomUp1, ae[curr], Tex::Bloom1, Tex::Bloom2, Tex::BloomUp3],
+        &[Tex::Display],
+        [0; 4],
+    );
     r.dispatch(&p.cas, &[Tex::Display], &[Tex::Output], [0; 4]);
 }
 /// HUD layout (Unity: counter top-right at (-36, -28) of a 1920x1080 reference canvas,
@@ -518,7 +526,7 @@ fn run() -> Result<()> {
         if frame_input.pressed(b'V' as usize) {
             vsync = !vsync;
         }
-        // Development builds: N / J / L / U / T / F7 / F8 (src/dev.rs)
+        // Development builds: N / J / L / G / U / T / F7 / F8 (src/dev.rs)
         #[cfg(dev_tools)]
         {
             if dev.keys(&frame_input, &mut ws, &mut player, &mut camera, &mut probe) {
@@ -652,6 +660,13 @@ fn run() -> Result<()> {
             ae_reference_ev(ws.index, params.sun_dir[1]),
             AE_DAY_SCENE[ws.index.min(2)],
         ];
+        // Dreamy look of this world and time of day (post, sky and fog colour; development
+        // builds: G turns it off - the v1.1.0 image)
+        #[cfg(dev_tools)]
+        let look_on = !dev.look_off;
+        #[cfg(not(dev_tools))]
+        let look_on = true;
+        look::fill(&mut params, ws.index, ws.tod_progress(), camera.fov_deg, renderer.internal_h, look_on);
         // Dynamic point lights near the camera: the uncollected Shards and the charging ball
         // (none away from them)
         dynlights::fill(&mut params, camera.pos, &view_proj, &ws.shards, time, ball_pos, player.charge_ratio());

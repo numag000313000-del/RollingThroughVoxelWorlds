@@ -5,6 +5,8 @@
 //!  J   look at the next uncollected shard from ~20 m (outside its 12 m pickup range): its
 //!      dynamic light on the ground
 //!  L   dynamic point lights on / off (with F7: the same frame each way)
+//!  G   the dreamy look (src/look.rs) on / off: off is the v1.1.0 image (with F7: the same
+//!      frame each way)
 //!  U   drop onto a cave floor below (World 1 Menger halls, World 3 roofed caves)
 //!  T   step the time of day (smooth transition)
 //!  F7  freeze the simulation (camera, ball, time of day) for A/B screenshots
@@ -67,6 +69,8 @@ pub struct Dev {
     pub paused: bool,
     /// L: no dynamic point lights uploaded
     pub lights_off: bool,
+    /// G: the dreamy look off (the v1.1.0 image)
+    pub look_off: bool,
     /// Total floating-origin shift since the world was loaded (title: absolute position)
     origin_offset: Vec3,
     origin_shifts: u32,
@@ -88,6 +92,7 @@ impl Dev {
             view: 0,
             paused: false,
             lights_off: false,
+            look_off: false,
             origin_offset: Vec3::ZERO,
             origin_shifts: 0,
             unpack_ms,
@@ -142,6 +147,9 @@ impl Dev {
         }
         if input.pressed(b'L' as usize) {
             self.lights_off = !self.lights_off;
+        }
+        if input.pressed(b'G' as usize) {
+            self.look_off = !self.look_off;
         }
         if input.pressed(VK_F7) {
             self.paused = !self.paused;
@@ -200,7 +208,7 @@ impl Dev {
             String::new()
         };
         let title = format!(
-            "Rolling Through Voxel Worlds [dev] | {:.1} FPS | GPU {:.2} ms{} | peak IRR {:.2} frame {:.1} ms | AE {:+.2} EV (target {:+.2}) scene {:.2} ({:.2}) | {}x{} -> {}x{} | {} | {} | [{}] {} | Speed {:.1} (Max {:.1}) | Energy {:.0}/{:.0} Charge {:.0}/{:.0} | FOV {:.0} | Enc {:.2} Room {:.2} | bake {:.1}+{:.1}+{:.1} ms unpack {:.2} ms | abs {:.0},{:.0} y {:.0} shifts {}{}{}{} | DL {}{}",
+            "Rolling Through Voxel Worlds [dev] | {:.1} FPS | GPU {:.2} ms{} | peak IRR {:.2} frame {:.1} ms | AE {:+.2} EV (target {:+.2}) scene {:.2} ({:.2}) | {}x{} -> {}x{} | {} | {} | [{}] {} | Speed {:.1} (Max {:.1}) | Energy {:.0}/{:.0} Charge {:.0}/{:.0} | FOV {:.0} | Enc {:.2} Room {:.2} | bake {:.1}+{:.1}+{:.1} ms unpack {:.2} ms | abs {:.0},{:.0} y {:.0} shifts {}{}{}{} | DL {}{}{}",
             fps,
             d.gpu_ms,
             passes,
@@ -240,6 +248,7 @@ impl Dev {
             if audio_ok { "" } else { " | NO AUDIO DEVICE" },
             dyn_count,
             if self.lights_off { " off" } else { "" },
+            if self.look_off { " | LOOK off" } else { "" },
         );
         unsafe {
             let _ = SetWindowTextW(hwnd, &HSTRING::from(title));
