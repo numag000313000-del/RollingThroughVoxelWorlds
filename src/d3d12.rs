@@ -124,9 +124,18 @@ pub struct FrameParams {
     /// Auto exposure: x frame time (0 while paused), y 1 = reset (jump to the target), z the
     /// reference exposed log2 luminance of this world and time of day
     pub exposure_params: [f32; 4],
+
+    // ---- Dynamic point lights (src/dynlights.rs; CSResolve) ----
+    /// xyz position, w radius (the light ends there)
+    pub dyn_light_pos_rad: [[f32; 4]; 8],
+    /// rgb linear colour x intensity, w 0
+    pub dyn_light_color: [[f32; 4]; 8],
+    /// Lights in use (0..8; 0 skips them all). The struct ends here: 900 bytes used, padded to
+    /// 1024 by the 256-byte alignment (the 8 lights do not fit in v1.0.0's 768)
+    pub dyn_light_count: u32,
 }
 
-const _: () = assert!(size_of::<FrameParams>() == 768);
+const _: () = assert!(size_of::<FrameParams>() == 1024);
 // The HLSL cbuffer packing (frame_params.hlsli, checked against the dxc reflection dump): the
 // scalar rows and the float4 / array members after them sit at these offsets
 const _: () = {
@@ -138,6 +147,9 @@ const _: () = {
     assert!(offset_of!(FrameParams, shard_base) == 400);
     assert!(offset_of!(FrameParams, post_params) == 592);
     assert!(offset_of!(FrameParams, exposure_params) == 624);
+    assert!(offset_of!(FrameParams, dyn_light_pos_rad) == 640);
+    assert!(offset_of!(FrameParams, dyn_light_color) == 768);
+    assert!(offset_of!(FrameParams, dyn_light_count) == 896);
 };
 
 /// Intermediate textures. Index into `Targets::tex`.

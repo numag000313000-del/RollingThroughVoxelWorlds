@@ -2,6 +2,9 @@
 //! `--features dev-tools`; never in the release exe): the debug keys and the diagnostic
 //! window title.
 //!  N   warp next to the next uncollected shard
+//!  J   look at the next uncollected shard from ~20 m (outside its 12 m pickup range): its
+//!      dynamic light on the ground
+//!  L   dynamic point lights on / off (with F7: the same frame each way)
 //!  U   drop onto a cave floor below (World 1 Menger halls, World 3 roofed caves)
 //!  T   step the time of day (smooth transition)
 //!  F7  freeze the simulation (camera, ball, time of day) for A/B screenshots
@@ -35,6 +38,26 @@ fn teleport(target: Vec3, player: &mut Player, camera: &mut OrbitCamera, probe: 
     probe.reset();
 }
 
+/// J: a ball spot 14-30 m (horizontally) from the next uncollected shard from `from` on, outside
+/// its pickup range and within 8 m of its height, and the camera yaw facing the shard
+fn shard_view(ws: &WorldState, from: usize) -> Option<(usize, Vec3, f32)> {
+    let n = ws.shards.len();
+    let i = (0..n).map(|k| (from + k) % n).find(|&k| ws.shards[k].active)?;
+    let base = ws.shards[i].base;
+    let w = ws.preset();
+    for k in 0..8 {
+        let a = k as f32 * std::f32::consts::TAU / 8.0;
+        let hint = base + Vec3::new(a.cos() * 20.0, 6.0, a.sin() * 20.0);
+        let spot = crate::sdf::find_safe_spawn(hint, w.search_min_y, w.search_max_y, w.iterations, w.terrain);
+        let d = spot - base;
+        let h = (d.x * d.x + d.z * d.z).sqrt();
+        if (14.0..=30.0).contains(&h) && d.y.abs() < 8.0 {
+            return Some((i, spot, (-d.x).atan2(-d.z).to_degrees()));
+        }
+    }
+    None
+}
+
 pub struct Dev {
     /// N: the search for the next uncollected shard starts here
     next_shard: usize,
@@ -42,6 +65,8 @@ pub struct Dev {
     pub view: u32,
     /// F7: simulation frozen
     pub paused: bool,
+    /// L: no dynamic point lights uploaded
+    pub lights_off: bool,
     /// Total floating-origin shift since the world was loaded (title: absolute position)
     origin_offset: Vec3,
     origin_shifts: u32,
@@ -62,6 +87,7 @@ impl Dev {
             next_shard: 0,
             view: 0,
             paused: false,
+            lights_off: false,
             origin_offset: Vec3::ZERO,
             origin_shifts: 0,
             unpack_ms,
@@ -96,6 +122,14 @@ impl Dev {
                 moved = true;
             }
         }
+        if input.pressed(b'J' as usize) {
+            if let Some((i, target, yaw)) = shard_view(ws, self.next_shard) {
+                self.next_shard = i + 1;
+                teleport(target, player, camera, probe);
+                camera.yaw_deg = yaw;
+                moved = true;
+            }
+        }
         if input.pressed(b'U' as usize) {
             let roofed = ws.preset().terrain == TerrainType::GyroidCavern;
             if let Some(target) = ws.field.find_cave_spot(player.body.pos, roofed) {
@@ -105,6 +139,9 @@ impl Dev {
         }
         if input.pressed(b'T' as usize) {
             ws.set_phase((ws.phase + 1) % TIME_PHASES.len());
+        }
+        if input.pressed(b'L' as usize) {
+            self.lights_off = !self.lights_off;
         }
         if input.pressed(VK_F7) {
             self.paused = !self.paused;
@@ -127,6 +164,7 @@ impl Dev {
         camera: &OrbitCamera,
         probe: &AcousticProbe,
         audio_ok: bool,
+        dyn_count: u32,
     ) {
         let d = &renderer.diag;
         self.stat_frames += 1;
@@ -162,7 +200,7 @@ impl Dev {
             String::new()
         };
         let title = format!(
-            "Rolling Through Voxel Worlds [dev] | {:.1} FPS | GPU {:.2} ms{} | peak IRR {:.2} frame {:.1} ms | AE {:+.2} EV (target {:+.2}) scene {:.2} ({:.2}) | {}x{} -> {}x{} | {} | {} | [{}] {} | Speed {:.1} (Max {:.1}) | Energy {:.0}/{:.0} Charge {:.0}/{:.0} | FOV {:.0} | Enc {:.2} Room {:.2} | bake {:.1}+{:.1}+{:.1} ms unpack {:.2} ms | abs {:.0},{:.0} y {:.0} shifts {}{}{}{}",
+            "Rolling Through Voxel Worlds [dev] | {:.1} FPS | GPU {:.2} ms{} | peak IRR {:.2} frame {:.1} ms | AE {:+.2} EV (target {:+.2}) scene {:.2} ({:.2}) | {}x{} -> {}x{} | {} | {} | [{}] {} | Speed {:.1} (Max {:.1}) | Energy {:.0}/{:.0} Charge {:.0}/{:.0} | FOV {:.0} | Enc {:.2} Room {:.2} | bake {:.1}+{:.1}+{:.1} ms unpack {:.2} ms | abs {:.0},{:.0} y {:.0} shifts {}{}{}{} | DL {}{}",
             fps,
             d.gpu_ms,
             passes,
@@ -200,6 +238,8 @@ impl Dev {
             if self.paused { " | PAUSED" } else { "" },
             if input::is_locked() { "" } else { " | click to lock" },
             if audio_ok { "" } else { " | NO AUDIO DEVICE" },
+            dyn_count,
+            if self.lights_off { " off" } else { "" },
         );
         unsafe {
             let _ = SetWindowTextW(hwnd, &HSTRING::from(title));

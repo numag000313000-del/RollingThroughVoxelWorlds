@@ -49,6 +49,11 @@ cbuffer FrameParams : register(b0)
     float4 _PostParams;        // x exposure, y speed effect 0..1, z F8 debug view (ENABLE_DEBUG_VIEWS builds)
     float4 _IrrParams;         // x crossfade weight of the next irradiance volume (t14..t16)
     float4 _ExposureParams;    // auto exposure: x dt (0 paused), y reset, z reference exposed log2 luminance, w the world's daylight scene log2 (Purkinje)
+
+    // ---- Dynamic point lights (exp/point-lights; CSResolve, additive, no shadows) ----
+    float4 _DynLightPosRad[8]; // xyz position, w radius R (the light ends there)
+    float4 _DynLightColor[8];  // rgb linear colour x intensity (w 0)
+    uint   _DynLightCount;     // lights in use (0..8; 0 skips them all)
 };
 
 // Per-pass root constants (4 x 32-bit)

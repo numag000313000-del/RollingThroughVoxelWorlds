@@ -8,6 +8,7 @@ mod audio;
 mod camera;
 mod chord_data;
 mod d3d12;
+mod dynlights;
 #[cfg(dev_tools)]
 mod dev;
 mod dxil;
@@ -295,9 +296,10 @@ fn record_passes(
     r.dispatch(&p.temporal, &[Tex::RawGI, nd[curr], nd[prev], hist[prev]], &[hist[curr]], [0; 4]);
     r.dispatch(&p.atrous, &[hist[curr], nd[curr]], &[Tex::AtrousTemp], [1, 0, 0, 0]);
     r.dispatch(&p.atrous, &[Tex::AtrousTemp, nd[curr]], &[Tex::ShadowFiltered], [2, 0, 0, 0]);
+    // (t4: this frame's normals, for the dynamic lights)
     r.dispatch(
         &p.resolve,
-        &[Tex::DirectAO, Tex::RawGI, Tex::Albedo, Tex::ShadowFiltered],
+        &[Tex::DirectAO, Tex::RawGI, Tex::Albedo, Tex::ShadowFiltered, nd[curr]],
         &[Tex::Resolved],
         [0; 4],
     );
@@ -516,7 +518,7 @@ fn run() -> Result<()> {
         if frame_input.pressed(b'V' as usize) {
             vsync = !vsync;
         }
-        // Development builds: N / U / T / F7 / F8 (src/dev.rs)
+        // Development builds: N / J / L / U / T / F7 / F8 (src/dev.rs)
         #[cfg(dev_tools)]
         {
             if dev.keys(&frame_input, &mut ws, &mut player, &mut camera, &mut probe) {
@@ -650,6 +652,14 @@ fn run() -> Result<()> {
             ae_reference_ev(ws.index, params.sun_dir[1]),
             AE_DAY_SCENE[ws.index.min(2)],
         ];
+        // Dynamic point lights near the camera: the uncollected Shards and the charging ball
+        // (none away from them)
+        dynlights::fill(&mut params, camera.pos, &view_proj, &ws.shards, time, ball_pos, player.charge_ratio());
+        // development builds: L turns them off (under F7 the same frame each way)
+        #[cfg(dev_tools)]
+        if dev.lights_off {
+            params.dyn_light_count = 0;
+        }
         // Irradiance: this frame's chunk of the next time of day's volume (if any) and the
         // cross-fade toward it while the sky changes
         let (irr_chunk, irr_display) = irr_sched.next(ws.phase, sim_dt);
@@ -671,7 +681,7 @@ fn run() -> Result<()> {
 
         // development builds: statistics and the diagnostic title
         #[cfg(dev_tools)]
-        dev.frame_done(hwnd, dt, &renderer, &ws, &player, &camera, &probe, audio.device_ok);
+        dev.frame_done(hwnd, dt, &renderer, &ws, &player, &camera, &probe, audio.device_ok, params.dyn_light_count);
     }
 
     #[cfg(debug_assertions)]

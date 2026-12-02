@@ -27,6 +27,7 @@ Texture2D<float4>   _DirectAOIn       : register(t0); // rgb: sun light w/o soft
 Texture2D<float4>   _GIIn             : register(t1); // rgb: ambient (RawGI)
 Texture2D<float4>   _AlbedoIn         : register(t2);
 Texture2D<float4>   _ShadowIn         : register(t3); // r: denoised sun-disk soft shadow
+Texture2D<float4>   _ResolveNormalIn  : register(t4); // rgb: this frame's normal (dynamic lights)
 RWTexture2D<float4> _PreSharpColorOut : register(u0);
 
 // ---- CSBloomDown / CSBloomUp / CSToneMap ----
@@ -2785,6 +2786,39 @@ float3 ToDisplay(float3 linearHdr)
     if (!DebugViewActive()) c = ApplyPurkinje(c, ExposureState().z);
     return LinearToSRGB(PBRNeutralToneMapping(c));
 }
+
+// ---- Dynamic point lights (exp/point-lights; src/dynlights.rs) ----
+// Additive only, on top of all the lighting above: the uncollected Shards and the charging ball.
+// No shadows (the baked distance volume is not metric in Worlds 2 / 3); a count of 0 skips all
+// of it.
+static const float DYN_WRAP = 0.12;          // wrap diffuse: the far side still gets a little
+
+// saturate(1 - (d/R)^4)^2 / (d^2 + 0.5) from d^2 and R^2: 0 from R on (window_atten in src/dynlights.rs)
+float DynWindowAtten(float d2, float r2)
+{
+    float x = d2 / r2;
+    float w = saturate(1.0 - x * x);
+    return w * w / (d2 + 0.5);
+}
+
+// Irradiance of the dynamic point lights at terrain point p with normal n (N.L plus a little wrap)
+float3 DynamicIrradiance(float3 p, float3 n)
+{
+    float3 e = float3(0.0, 0.0, 0.0);
+    uint na = min(_DynLightCount, 8u);
+    [loop]
+    for (uint i = 0; i < na; i++)
+    {
+        float4 pr = _DynLightPosRad[i];
+        float3 l = pr.xyz - p;
+        float d2 = dot(l, l);
+        float r2 = pr.w * pr.w;
+        if (d2 >= r2) continue;
+        float nl = dot(n, l) * rsqrt(max(d2, 1e-6));
+        e += _DynLightColor[i].rgb * (DynWindowAtten(d2, r2) * (max(nl, 0.0) + saturate((nl + 0.5) / 1.5) * DYN_WRAP));
+    }
+    return e;
+}
 // =========================================================================
 // Kernel 3: Resolve in linear HDR with directional aerial perspective
 // =========================================================================
@@ -2846,6 +2880,14 @@ void CSResolve(uint3 id : SV_DispatchThreadID)
     // debug views: neutral there)
     float3 totalIrradiance = directLight * lerp(0.86, 1.0, contactAO) + ambient * MultiBounceAO(contactAO, albedoData.rgb);
     float3 litColor = albedoData.rgb * totalIrradiance;
+    // dynamic lights, added to the lit surface (fogged with it). Not on the ball, the crystals
+    // or an F8 view: those write albedo exactly 1 (no terrain colour has three equal channels)
+    [branch]
+    if (_DynLightCount != 0u && any(albedoData.rgb != 1.0))
+    {
+        float3 n = _ResolveNormalIn.Load(int3(id.xy, 0)).xyz;
+        litColor += albedoData.rgb * DynamicIrradiance(hitPos, n);
+    }
 
     // Fog in two layers, split by how open the air along the view ray is (baked sky
     // visibility at four points): open air takes the distance fog / aerial perspective in the
