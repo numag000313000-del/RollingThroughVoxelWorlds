@@ -363,21 +363,32 @@ impl OrbitCamera {
         let path_radius = PATH_RADIUS.min(field.metric_sdf(from) * START_CLEARANCE_SHARE);
         let path_hit = field.sphere_cast_surface(from, dir, max, path_radius);
         let end = path_hit.unwrap_or(max);
-        // clearance missing at camera position c (<= 0: clear)
-        let deficit = |c: Vec3, radius: f32, corners: bool| {
+        // clearance missing at camera position c (<= 0: clear) for a sphere of `radius` and
+        // the near-plane corners at FOV `fov` (0: none)
+        let deficit = |c: Vec3, radius: f32, fov: f32| {
             let mut d = radius - field.metric_sdf(c);
-            if corners && d <= 0.0 {
+            if fov > 0.0 && d <= 0.0 {
                 let to = look_at - c;
                 let forward = if to.length() > 1e-4 { to.normalize() } else { -dir };
-                for p in near_plane_corners(c, forward, view) {
+                for p in near_plane_corners(c, forward, (fov, view.1)) {
                     d = d.max(CORNER_CLEARANCE - field.metric_sdf(p));
                 }
             }
             d
         };
-        let t = [(CAMERA_RADIUS, true), (CAMERA_RADIUS_MIN, true), (CAMERA_RADIUS_MIN, false), (path_radius, false)]
+        // where the wide near plane of a high speed fits nowhere: at least its centre (the
+        // DEFAULT_FOV part; the speed effects blur the outer screen)
+        let core = view.0.min(DEFAULT_FOV);
+        let tiers = [
+            (CAMERA_RADIUS, view.0),
+            (CAMERA_RADIUS_MIN, view.0),
+            (CAMERA_RADIUS_MIN, core),
+            (CAMERA_RADIUS_MIN, 0.0),
+            (path_radius, 0.0),
+        ];
+        let t = tiers
             .iter()
-            .find_map(|&(r, corners)| last_clear(from, dir, end, |c| deficit(c, r, corners)))
+            .find_map(|&(r, fov)| last_clear(from, dir, end, |c| deficit(c, r, fov)))
             .unwrap_or(0.0);
         if path_hit.is_none() && t >= max {
             (max, None)
