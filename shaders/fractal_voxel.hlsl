@@ -3156,7 +3156,7 @@ static const float WATER_ETA = 0.7502;           // air / water (1 / 1.333)
 static const float WATER_PATH_MAX = 3.0;         // m: the longest path through the water counted
 static const float WATER_SHIFT_MAX = 24.0;       // pixels: the refraction's largest image shift
 static const int WATER_REFL_STEPS = 24;          // the reflection march (the Menger alone)
-static const float WATER_REFL_MAX = 220.0;       // m: its range
+static const float WATER_REFL_MAX = 180.0;       // m: its range
 static const int WATER_SUN_STEPS = 20;           // its sun visibility (the baked distance volume)
 
 // Band limit of one wave: 0 where it would alias (wavelength / footprint <= 2), 1 from 4
@@ -3670,10 +3670,11 @@ void CSWater(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             float3 rdq = normalize(rd + dRx * off.x + dRy * off.y);
             bool okQ = hitQ > 0.0 && rdq.y < -1e-5 && (WATER_Y - ro.y) / rdq.y < hitQ;
             float3 bottom = okQ ? _WaterHdrIn.SampleLevel(s_LinearClamp, q * _ScreenSize.zw, 0.0).rgb : src.rgb;
-            // tile grooves on the submerged terrain (not the ball or a crystal: albedo exactly 1)
+            // tile grooves on the submerged floor only (its upward faces; not the walls' or the
+            // pillars' sides under the water, nor the ball or a crystal: albedo exactly 1)
             float3 pb = ro + rd * tBottom + shift;
             [branch]
-            if (tEnd < 1e8 && pb.y < WATER_Y && any(albedoData.rgb != 1.0))
+            if (tEnd < 1e8 && pb.y < WATER_Y && nHit.y > 0.7 && any(albedoData.rgb != 1.0))
             {
                 float3 na = SnapToMajorAxis(nHit, rd);
                 float wTiles = tBottom * pixAng / (max(abs(dot(rd, na)), 0.08) * WATER_TILE);
