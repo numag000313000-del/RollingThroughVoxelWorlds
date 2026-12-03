@@ -10,7 +10,7 @@ use crate::chord_data::{WorldBgmData, WORLD_BGM};
 use crate::sound_params::{SoundParams, DEFAULT_PARAMS};
 
 pub const SAMPLE_RATE: f32 = 48_000.0;
-pub const EVENT_COUNT: usize = 5;
+pub const EVENT_COUNT: usize = 7;
 
 /// Mix-mute bits for `AudioSnapshot::mix_mute` (solo / mute in tools/sound_lab)
 #[allow(dead_code)]
@@ -36,6 +36,10 @@ pub enum AudioEvent {
     Shard = 3,
     /// strength = new world id (0..2)
     WorldSwitch = 4,
+    /// Into World 1's water: strength = speed down (m/s)
+    WaterEntry = 5,
+    /// Out of it: strength = speed up (m/s)
+    WaterExit = 6,
 }
 
 /// Game state as seen by the audio thread for one block.
@@ -57,6 +61,8 @@ pub struct AudioSnapshot {
     pub enclosure: f32,
     /// 0 tight .. 1 huge space
     pub room_size: f32,
+    /// How deep the ball wades in water (src/water.rs): 0 dry .. 1 its bottom at the floor
+    pub wet: f32,
     /// Per event kind: (monotonic counter, strength of the latest event)
     pub events: [(u32, f32); EVENT_COUNT],
 }
@@ -204,6 +210,12 @@ enum ShotKind {
     Impact,
     Bell,
     Chime,
+    /// Into the water: the cavity's rising bloop, the splash, the spray when fast
+    Splash,
+    /// Out of it: a short hiss of water running off
+    Liftoff,
+    /// A droplet falling back (f0: its pitch)
+    Drop,
 }
 
 #[derive(Clone, Copy)]
@@ -242,6 +254,9 @@ impl OneShot {
             ShotKind::Impact => p.impact_decay * 7.0 + 0.01,
             ShotKind::Bell => p.shard_decay * 5.0,
             ShotKind::Chime => p.world_decay * 5.0,
+            ShotKind::Splash => p.splash_noise_time.max(p.splash_tone_time).max(0.3) + 0.01,
+            ShotKind::Liftoff => p.liftoff_time + 0.01,
+            ShotKind::Drop => 0.08,
         }
     }
 
@@ -293,7 +308,8 @@ impl OneShot {
                 let f = p.impact_f0 * (p.impact_f1 / p.impact_f0).powf((t / (p.impact_decay * 2.5)).min(1.0));
                 self.phase = wrap(self.phase + f * dt);
                 let env = (t / 0.002).min(1.0) * (-t / p.impact_decay).exp();
-                let click = rng.white() * (-t / 0.004).exp() * p.impact_click;
+                // (f0: how wet the landing was - no click of dry stone in the water)
+                let click = rng.white() * (-t / 0.004).exp() * p.impact_click * (1.0 - self.f0);
                 let s = (sine(self.phase) * env + click) * p.impact_gain;
                 (s, s, 0.05)
             }
@@ -316,6 +332,40 @@ impl OneShot {
                 let env = (t / 0.02).min(1.0) * (-t / p.world_decay).exp();
                 let s = lp * env * p.world_gain;
                 (s, s, p.world_send)
+            }
+            ShotKind::Splash => {
+                // the cavity's bloop: a sine rising 180 -> 420 Hz over ~45 ms
+                let st = p.splash_tone_time;
+                let f = p.splash_f0 * (p.splash_f1 / p.splash_f0).powf((t / st).min(1.0));
+                self.phase = wrap(self.phase + f * dt);
+                let tone_env = (t / 0.003).min(1.0) * (1.0 - (t / st).min(1.0)).powi(2);
+                // the splash: noise band-passed to ~0.8-4.5 kHz over ~0.28 s
+                let nt = p.splash_noise_time;
+                let noise_env = (t / 0.004).min(1.0) * (1.0 - (t / nt).min(1.0)).powi(3);
+                let n = self.svf.band(rng.white(), &SvfCoef::new(p.splash_noise_hz, p.splash_noise_q));
+                // fine spray (f0: the share of a fast entry)
+                let (_, _, hp) = self.svf2.tick(rng.white(), &SvfCoef::new(6500.0, 0.7));
+                let spray_env = self.f0 * (t / 0.002).min(1.0) * (-t / 0.06).exp();
+                let s = (sine(self.phase) * tone_env * p.splash_tone_gain
+                    + n * noise_env * p.splash_noise_gain
+                    + hp * spray_env * p.splash_spray_gain)
+                    * p.splash_gain;
+                (s, s, p.water_send)
+            }
+            ShotKind::Liftoff => {
+                // water running off: noise band-passed to ~1.2-5 kHz over ~0.13 s
+                let lt = p.liftoff_time;
+                let env = (t / 0.01).min(1.0) * (1.0 - (t / lt).min(1.0)).powi(2);
+                let s = self.svf.band(rng.white(), &SvfCoef::new(p.liftoff_hz, p.liftoff_q)) * env * p.liftoff_gain;
+                (s, s, p.water_send)
+            }
+            ShotKind::Drop => {
+                // a short sine chirping up
+                let f = self.f0 * (1.0 + 0.8 * (t / 0.015).min(1.0));
+                self.phase = wrap(self.phase + f * dt);
+                let env = (t / 0.001).min(1.0) * (-t / 0.012).exp();
+                let s = sine(self.phase) * env * p.drop_gain;
+                (s, s, p.water_send)
             }
         };
         self.t += dt;
@@ -492,6 +542,9 @@ pub struct AudioSynth {
     tod_s: f32,
     enclosure_s: f32,
     room_s: f32,
+    /// How deep the ball wades: this block's (the landing thud's cut) and smoothed
+    wet_now: f32,
+    wet_s: f32,
     master_vol: f32,
     part_gain: [f32; 5],
 
@@ -500,6 +553,13 @@ pub struct AudioSynth {
     roll_svf: Svf,
     roll_am: f32,
     roll_c: SvfCoef,
+    // wading (replaces the dry roll in the water): low band of noise, slowly swelling, and spray
+    wade_svf: [Svf; 2],
+    wade_c: SvfCoef,
+    wade_wobble: Wobble,
+    wade_mod: f32,
+    spray_svf: [Svf; 2],
+    spray_c: SvfCoef,
     // wind: low air + 2 resonant whistles x 2 channels
     air_svf: Svf,
     air_c: SvfCoef,
@@ -564,12 +624,20 @@ impl AudioSynth {
             tod_s: 0.0,
             enclosure_s: 0.0,
             room_s: 0.5,
+            wet_now: 0.0,
+            wet_s: 0.0,
             master_vol: 0.0,
             part_gain: [1.0; 5],
             brown: 0.0,
             roll_svf: Svf::default(),
             roll_am: 0.0,
             roll_c: SvfCoef::new(200.0, 1.0),
+            wade_svf: [Svf::default(); 2],
+            wade_c: SvfCoef::new(420.0, 0.9),
+            wade_wobble: Wobble { a: 0.21, b: 0.55, n: 0.0 },
+            wade_mod: 1.0,
+            spray_svf: [Svf::default(); 2],
+            spray_c: SvfCoef::new(2600.0, 0.87),
             air_svf: Svf::default(),
             air_c: SvfCoef::new(100.0, 0.7),
             whistle_svf: [[Svf::default(); 2]; 2],
@@ -675,7 +743,28 @@ impl AudioSynth {
             }
             AudioEvent::Impact => {
                 let g = ((strength - 3.5) / 15.0).clamp(0.08, 1.0);
-                self.spawn(OneShot { kind: ShotKind::Impact, gain: g, ..base });
+                // in the water no dry stone thud (the splash plays): cut down, without its click
+                let wet = self.wet_now.max(self.wet_s).clamp(0.0, 1.0);
+                let g = g * (1.0 - self.params.water_impact_duck.clamp(0.0, 1.0) * wet);
+                self.spawn(OneShot { kind: ShotKind::Impact, gain: g, f0: wet, ..base });
+            }
+            AudioEvent::WaterEntry => {
+                let v = if strength.is_finite() { strength.max(0.0) } else { 0.0 };
+                let g = (0.4 + v / 15.0).min(1.0);
+                let fast = smoothstep(4.0, 15.0, v);
+                self.spawn(OneShot { kind: ShotKind::Splash, gain: g, f0: fast, ..base });
+                // droplets falling back, more after a fast entry
+                for _ in 0..2 + (fast * 3.0) as usize {
+                    self.spawn_drop(0.08, 0.4, g);
+                }
+            }
+            AudioEvent::WaterExit => {
+                let v = if strength.is_finite() { strength.max(0.0) } else { 0.0 };
+                let g = ((v + 1.0) / 6.0).clamp(0.3, 1.0);
+                self.spawn(OneShot { kind: ShotKind::Liftoff, gain: g, ..base });
+                for _ in 0..3 {
+                    self.spawn_drop(0.05, 0.4, g);
+                }
             }
             AudioEvent::Shard => {
                 // rising arpeggio over the current chord root; the 4th resolves to a maj9 chord
@@ -719,6 +808,14 @@ impl AudioSynth {
         }
     }
 
+    /// A droplet after `from` .. `from + span` s, at a random pitch and place
+    fn spawn_drop(&mut self, from: f32, span: f32, gain: f32) {
+        let u = 0.5 + 0.5 * self.rng.white();
+        let pitch = 0.5 + 0.5 * self.rng.white();
+        let pan = self.rng.white() * 0.6;
+        self.spawn(OneShot { kind: ShotKind::Drop, delay: from + span * u, gain, f0: 1400.0 + 1800.0 * pitch, pan, ..OneShot::OFF });
+    }
+
     fn handle_events(&mut self, snap: &AudioSnapshot) {
         const KINDS: [AudioEvent; EVENT_COUNT] = [
             AudioEvent::Jump,
@@ -726,6 +823,8 @@ impl AudioSynth {
             AudioEvent::Impact,
             AudioEvent::Shard,
             AudioEvent::WorldSwitch,
+            AudioEvent::WaterEntry,
+            AudioEvent::WaterExit,
         ];
         for (i, kind) in KINDS.iter().enumerate() {
             let (count, strength) = snap.events[i];
@@ -754,6 +853,7 @@ impl AudioSynth {
         let room = if snap.room_size.is_finite() { snap.room_size.clamp(0.0, 1.0) } else { 0.5 };
         self.enclosure_s += (enclosure - self.enclosure_s) * smooth_k(0.15, rate);
         self.room_s += (room - self.room_s) * smooth_k(0.15, rate);
+        self.wet_s += (self.wet_now - self.wet_s) * smooth_k(0.05, rate);
         // BGM low-pass: log-interpolated from fully open toward cave_bgm_lpf_hz
         let lp_open = CAVE_LPF_OPEN_HZ.ln();
         let lp_cave = p.cave_bgm_lpf_hz.clamp(20.0, CAVE_LPF_OPEN_HZ).ln();
@@ -775,6 +875,12 @@ impl AudioSynth {
         let sp = self.speed_s;
         let roll_t = ((1.0 + sp / 5.0).ln() / 9f32.ln()).min(1.0);
         self.roll_c = SvfCoef::new(p.roll_freq_lo + (p.roll_freq_hi - p.roll_freq_lo) * roll_t, p.roll_q);
+        // Wading: the low band swells slowly (faster as the ball goes faster), the spray band
+        let wade_t = (sp / p.wade_full_speed.max(1.0)).min(1.0);
+        let wob = self.wade_wobble.tick(p.wade_mod_rate * (0.6 + 0.8 * wade_t), block_dt, &mut self.rng);
+        self.wade_mod = 1.0 - p.wade_mod_depth.clamp(0.0, 1.0) * (0.5 + 0.5 * wob);
+        self.wade_c = SvfCoef::new(p.wade_hz, p.wade_q);
+        self.spray_c = SvfCoef::new(p.wade_spray_hz, 0.87);
 
         // Wind: low air + two resonant whistles whose centres wobble slowly and rise with speed
         let w = self.wind_amount();
@@ -833,6 +939,7 @@ impl AudioSynth {
 
     /// Render one block of stereo samples in [-1, 1].
     pub fn render_stereo(&mut self, snap: &AudioSnapshot, out: &mut [[f32; 2]]) {
+        self.wet_now = if snap.wet.is_finite() { snap.wet.clamp(0.0, 1.0) } else { 0.0 };
         self.handle_events(snap);
         let dt = 1.0 / SAMPLE_RATE;
         self.peak_pre = [0.0; 2];
@@ -845,7 +952,12 @@ impl AudioSynth {
 
             // per-block gains
             let sp = self.speed_s;
-            let roll_gain = self.grounded_s * (sp / 8.0).min(1.0) * p.roll_gain * g_roll;
+            // (in the water the dry roll gives way to the wading)
+            let wet = self.wet_s;
+            let roll_gain = self.grounded_s * (sp / 8.0).min(1.0) * p.roll_gain * g_roll * (1.0 - wet);
+            let wade_t = (sp / p.wade_full_speed.max(1.0)).min(1.0);
+            let wade_gain = wet * wade_t * p.wade_gain * self.wade_mod * g_roll;
+            let spray_gain = wet * smoothstep(0.3, 1.0, wade_t) * p.wade_spray_gain * g_roll;
             let roll_am_rate = (sp / PI).min(40.0); // ball revolutions per second
             let w = self.wind_amount();
             let cave = self.enclosure_s;
@@ -893,6 +1005,19 @@ impl AudioSynth {
                     l += roll;
                     r += roll;
                     cave_send += roll * cave_sfx_send;
+                }
+
+                // --- wading: low noise band (250-700 Hz) and spray (1.5-4.5 kHz), silent at rest ---
+                if wade_gain > 1e-5 || spray_gain > 1e-5 {
+                    let wl = self.wade_svf[0].band(self.rng.white(), &self.wade_c) * wade_gain;
+                    let wr = self.wade_svf[1].band(self.rng.white(), &self.wade_c) * wade_gain;
+                    let sl = self.spray_svf[0].band(self.rng.white(), &self.spray_c) * spray_gain;
+                    let sr = self.spray_svf[1].band(self.rng.white(), &self.spray_c) * spray_gain;
+                    l += wl + sl;
+                    r += wr + sr;
+                    let mono = (wl + wr + sl + sr) * 0.5;
+                    rev_send += mono * p.water_send;
+                    cave_send += mono * cave_sfx_send;
                 }
 
                 // --- wind: low air + two resonant whistles (stereo) ---
@@ -1056,7 +1181,17 @@ mod tests {
         st.grounded = true;
         st.charge = 1.0;
         *counter += 1;
-        st.events = [(*counter, 1.0), (*counter, 1.0), (*counter, 80.0), (*counter, 4.0), (*counter, world as f32)];
+        // wading every other call (the dry roll then gives way to it; the thud is cut)
+        st.wet = (*counter % 2) as f32;
+        st.events = [
+            (*counter, 1.0),
+            (*counter, 1.0),
+            (*counter, 80.0),
+            (*counter, 4.0),
+            (*counter, world as f32),
+            (*counter, 60.0),
+            (*counter, 20.0),
+        ];
         render(s, &st, seconds)
     }
 
@@ -1176,7 +1311,8 @@ mod tests {
                     st.enclosure = enc;
                     st.room_size = room;
                     counter += 1;
-                    st.events = [(counter, 1.0), (counter, 1.0), (counter, 80.0), (counter, 4.0), (counter, 0.0)];
+                    st.wet = (counter % 2) as f32;
+                    st.events = [(counter, 1.0), (counter, 1.0), (counter, 80.0), (counter, 4.0), (counter, 0.0), (counter, 30.0), (counter, 8.0)];
                     let out = render(&mut s, &st, 0.8);
                     assert_clean(&out, &format!("base {base}, corner {corner}, enc {enc}, room {room}"));
                 }
@@ -1254,6 +1390,63 @@ mod tests {
             let diff: Vec<[f32; 2]> = ra.iter().zip(rb.iter()).map(|(x, y)| [x[0] - y[0], x[1] - y[1]]).collect();
             assert!(rms(&diff) > 0.01, "event {i} not audible (diff rms {})", rms(&diff));
         }
+    }
+
+    /// The water's sounds: the splash and the exit are clearly audible, then die away to silence
+    /// (reverb tail included); the wading is silent at rest and audible on the move, where the
+    /// dry roll gives way to it; a landing in the water loses its dry thud; nothing non-finite
+    /// or out of range, whatever the inputs
+    #[test]
+    fn water_sounds() {
+        // (everything but the one-shots silenced)
+        let quiet = AudioSnapshot { mix_mute: MIX_BGM | MIX_WIND | MIX_CHARGE | MIX_ROLL, ..snap(0, 2.0) };
+        for (i, v) in [(AudioEvent::WaterEntry as usize, 2.0f32), (AudioEvent::WaterEntry as usize, 20.0), (AudioEvent::WaterExit as usize, 3.0)] {
+            let mut s = AudioSynth::new();
+            let _ = render(&mut s, &quiet, 0.3);
+            let mut st = quiet;
+            st.events[i] = (1, v);
+            let hit = render(&mut s, &st, 0.4);
+            assert_clean(&hit, "splash");
+            assert!(rms(&hit) > 0.01, "event {i} at {v} m/s not audible: {}", rms(&hit));
+            let tail = render(&mut s, &st, 6.0);
+            assert_clean(&tail, "splash tail");
+            let last = &tail[tail.len() - 4_800..];
+            assert!(rms(last) < 1e-4, "event {i}: still {} after 6 s", rms(last));
+        }
+        // wading: the roll part alone (wet), at rest and on the move
+        let wade = |speed: f32, wet: f32, p: &SoundParams| {
+            let mut s = AudioSynth::new();
+            s.set_params(p);
+            let st = AudioSnapshot { speed, grounded: true, wet, mix_mute: MIX_BGM | MIX_WIND | MIX_CHARGE | MIX_SFX, ..snap(0, 2.0) };
+            let _ = render(&mut s, &st, 1.5);
+            let out = render(&mut s, &st, 1.0);
+            assert_clean(&out, "wading");
+            rms(&out)
+        };
+        assert!(wade(0.0, 1.0, &DEFAULT_PARAMS) < 1e-5, "wading audible at rest");
+        assert!(wade(6.0, 1.0, &DEFAULT_PARAMS) > 0.01, "wading not audible on the move");
+        // in the water the dry roll is gone: with the wading's own gains at 0, silence
+        let mut no_wade = DEFAULT_PARAMS;
+        no_wade.wade_gain = 0.0;
+        no_wade.wade_spray_gain = 0.0;
+        assert!(wade(6.0, 0.0, &no_wade) > 0.01, "dry roll not audible");
+        assert!(wade(6.0, 1.0, &no_wade) < 1e-4, "dry roll still audible in the water");
+        // a landing in the water: the thud cut down
+        let thud = |wet: f32| {
+            let mut s = AudioSynth::new();
+            let mut st = AudioSnapshot { wet, ..quiet };
+            let _ = render(&mut s, &st, 0.3);
+            st.events[AudioEvent::Impact as usize] = (1, 25.0);
+            rms(&render(&mut s, &st, 0.3))
+        };
+        let (dry, wet) = (thud(0.0), thud(1.0));
+        assert!(dry > 0.01 && wet < dry * 0.3, "landing thud dry {dry} vs in water {wet}");
+        // broken inputs
+        let mut s = AudioSynth::new();
+        let mut st = AudioSnapshot { wet: f32::NAN, speed: 5.0, grounded: true, ..snap(0, 2.0) };
+        st.events[AudioEvent::WaterEntry as usize] = (1, f32::INFINITY);
+        st.events[AudioEvent::WaterExit as usize] = (1, f32::NAN);
+        assert_clean(&render(&mut s, &st, 1.0), "NaN water inputs");
     }
 
     /// Solo / mute bits silence a part.

@@ -25,6 +25,7 @@ const SHADERS: &[(&str, &str)] = &[
     ("CSShaftMask", "CS_SHAFT_MASK"),
     ("CSShaftBlur", "CS_SHAFT_BLUR"),
     ("CSWater", "CS_WATER"),
+    ("CSWaterSim", "CS_WATER_SIM"),
 ];
 const SOURCE: &str = "shaders/fractal_voxel.hlsl";
 const SHADER_PROFILE: &str = "cs_6_0";

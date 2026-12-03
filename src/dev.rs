@@ -93,6 +93,11 @@ pub struct Dev {
     /// are a single frame's)
     frame_peak: f32,
     irr_peak: f32,
+    /// The shallow-water steps' GPU time and step count summed over the window's timed frames
+    /// (a step runs at 60 Hz, not every frame: the title shows the mean per frame)
+    ws_ms: f32,
+    ws_steps: usize,
+    ws_frames: u32,
 }
 
 impl Dev {
@@ -112,6 +117,9 @@ impl Dev {
             stat_frames: 0,
             frame_peak: 0.0,
             irr_peak: 0.0,
+            ws_ms: 0.0,
+            ws_steps: 0,
+            ws_frames: 0,
         }
     }
 
@@ -203,8 +211,11 @@ impl Dev {
         let d = &renderer.diag;
         self.stat_frames += 1;
         self.frame_peak = self.frame_peak.max(dt);
-        if crate::gpu_diag::pass_layout(d.pass_count).is_some() {
+        if let Some(l) = d.layout {
             self.irr_peak = self.irr_peak.max(d.pass_ms[0]);
+            self.ws_ms += d.pass_ms[6..6 + l.sim].iter().sum::<f32>();
+            self.ws_steps += l.sim;
+            self.ws_frames += 1;
         }
         let elapsed = self.stat_time.elapsed().as_secs_f32();
         if elapsed < 0.5 {
@@ -213,32 +224,38 @@ impl Dev {
         let fps = self.stat_frames as f32 / elapsed;
         let abs = player.body.pos - self.origin_offset;
         // GPU time per pass: irradiance update, raymarch, shadow temporal, shadow filter (2),
-        // resolve, water (only with its gate open), auto exposure, bloom (7), light shafts (mask
-        // + blur x3, only with their gate open), tone map, CAS, copy / present (AE listed last:
-        // the order the tools parse; WT / LS 0 while skipped)
+        // resolve, shallow-water steps and water (only with its gate open), auto exposure, bloom
+        // (7), light shafts (mask + blur x3, only with their gate open), tone map, CAS, copy /
+        // present (AE listed last: the order the tools parse; WT / WS / LS 0 while skipped). One
+        // frame's, but WS the window's mean per frame
         let pm = &d.pass_ms[..d.pass_count];
-        let passes = if let Some((w, ls)) = crate::gpu_diag::pass_layout(pm.len()) {
+        let ws_mean = if self.ws_frames > 0 { self.ws_ms / self.ws_frames as f32 } else { 0.0 };
+        let ws_steps = if self.ws_frames > 0 { self.ws_steps as f32 / self.ws_frames as f32 } else { 0.0 };
+        let passes = if let Some(l) = d.layout {
+            let o = 6 + l.sim; // after the shallow-water steps
+            let w = l.water;
             let tm = pm.len() - 3;
             format!(
-                " (IRR {:.2} RM {:.2} TP {:.2} AT {:.2} RS {:.2} BL {:.2} LS {:.3} WT {:.3} TM {:.2} CAS {:.2} CP {:.2} AE {:.2})",
+                " (IRR {:.2} RM {:.2} TP {:.2} AT {:.2} RS {:.2} BL {:.2} LS {:.3} WT {:.3} WS {:.3} TM {:.2} CAS {:.2} CP {:.2} AE {:.2})",
                 pm[0],
                 pm[1],
                 pm[2],
                 pm[3] + pm[4],
                 pm[5],
-                pm[7 + w..14 + w].iter().sum::<f32>(),
-                if ls > 0 { pm[14 + w..14 + w + ls].iter().sum::<f32>() } else { 0.0 },
-                if w > 0 { pm[6] } else { 0.0 },
+                pm[o + w + 1..o + w + 8].iter().sum::<f32>(),
+                pm[o + w + 8..o + w + 8 + l.shafts].iter().sum::<f32>(),
+                if w > 0 { pm[o] } else { 0.0 },
+                ws_mean,
                 pm[tm],
                 pm[tm + 1],
                 pm[tm + 2],
-                pm[6 + w]
+                pm[o + w]
             )
         } else {
             String::new()
         };
         let title = format!(
-            "Rolling Through Voxel Worlds [dev] | {:.1} FPS | GPU {:.2} ms{} | peak IRR {:.2} frame {:.1} ms | AE {:+.2} EV (target {:+.2}) scene {:.2} ({:.2}) | {}x{} -> {}x{} | {} | {} | [{}] {} | Speed {:.1} (Max {:.1}) | Energy {:.0}/{:.0} Charge {:.0}/{:.0} | FOV {:.0} | Enc {:.2} Room {:.2} | bake {:.1}+{:.1}+{:.1} ms unpack {:.2} ms | abs {:.0},{:.0} y {:.0} shifts {}{}{}{} | DL {}{}{} | LS {} gate {:.2} | WT {} gate {:.2}",
+            "Rolling Through Voxel Worlds [dev] | {:.1} FPS | GPU {:.2} ms{} | peak IRR {:.2} frame {:.1} ms | AE {:+.2} EV (target {:+.2}) scene {:.2} ({:.2}) | {}x{} -> {}x{} | {} | {} | [{}] {} | Speed {:.1} (Max {:.1}) | Energy {:.0}/{:.0} Charge {:.0}/{:.0} | FOV {:.0} | Enc {:.2} Room {:.2} | bake {:.1}+{:.1}+{:.1} ms unpack {:.2} ms | abs {:.0},{:.0} y {:.0} shifts {}{}{}{} | DL {}{}{} | LS {} gate {:.2} | WT {} gate {:.2} WS {:.2} steps/frame",
             fps,
             d.gpu_ms,
             passes,
@@ -283,6 +300,7 @@ impl Dev {
             shaft_gate,
             if self.water_off || self.look_off { "OFF" } else { "ON" },
             water_gate,
+            ws_steps,
         );
         unsafe {
             let _ = SetWindowTextW(hwnd, &HSTRING::from(title));
@@ -290,6 +308,9 @@ impl Dev {
         self.stat_frames = 0;
         self.frame_peak = 0.0;
         self.irr_peak = 0.0;
+        self.ws_ms = 0.0;
+        self.ws_steps = 0;
+        self.ws_frames = 0;
         self.stat_time = Instant::now();
     }
 }

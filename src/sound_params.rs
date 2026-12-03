@@ -123,4 +123,31 @@ sound_params! {
         cave_bgm_lpf_hz: 1800.0, 600.0, 18000.0, "BGM low-pass when enclosed (Hz)";
         cave_wind_atten: 0.8, 0.0, 1.0, "Wind attenuation (enclosed)";
     }
+    water {
+        splash_gain: 0.55, 0.0, 1.5, "Entry splash gain";
+        splash_f0: 180.0, 60.0, 600.0, "Entry tone start (Hz)";
+        splash_f1: 420.0, 100.0, 1500.0, "Entry tone end (Hz)";
+        splash_tone_time: 0.045, 0.01, 0.15, "Entry tone sweep (s)";
+        splash_tone_gain: 0.55, 0.0, 1.0, "Entry tone";
+        splash_noise_hz: 1900.0, 300.0, 8000.0, "Entry noise centre (Hz)";
+        splash_noise_q: 0.5, 0.3, 4.0, "Entry noise Q";
+        splash_noise_time: 0.28, 0.05, 1.0, "Entry noise length (s)";
+        splash_noise_gain: 0.7, 0.0, 1.5, "Entry noise";
+        splash_spray_gain: 0.3, 0.0, 1.0, "Entry spray (fast)";
+        liftoff_gain: 0.3, 0.0, 1.5, "Exit gain";
+        liftoff_hz: 2450.0, 500.0, 8000.0, "Exit noise centre (Hz)";
+        liftoff_q: 0.65, 0.3, 4.0, "Exit noise Q";
+        liftoff_time: 0.13, 0.03, 0.5, "Exit noise length (s)";
+        drop_gain: 0.12, 0.0, 1.0, "Droplet gain";
+        wade_gain: 0.3, 0.0, 1.0, "Wading gain";
+        wade_hz: 420.0, 100.0, 2000.0, "Wading centre (Hz)";
+        wade_q: 0.9, 0.3, 6.0, "Wading Q";
+        wade_mod_rate: 0.9, 0.05, 6.0, "Wading modulation rate (Hz)";
+        wade_mod_depth: 0.55, 0.0, 1.0, "Wading modulation depth";
+        wade_spray_gain: 0.12, 0.0, 1.0, "Wading spray gain";
+        wade_spray_hz: 2600.0, 500.0, 10000.0, "Wading spray centre (Hz)";
+        wade_full_speed: 8.0, 1.0, 40.0, "Wading full at speed (m/s)";
+        water_impact_duck: 0.85, 0.0, 1.0, "Landing thud cut in water";
+        water_send: 0.3, 0.0, 1.0, "Water reverb send";
+    }
 }

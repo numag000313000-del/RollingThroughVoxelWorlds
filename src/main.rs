@@ -278,13 +278,15 @@ struct Pipelines {
     shaft_mask: ID3D12PipelineState,
     shaft_blur: ID3D12PipelineState,
     water: ID3D12PipelineState,
+    water_sim: ID3D12PipelineState,
 }
 
 /// Record the frame. `curr` selects the ping-pong half for this frame.
 ///  irradiance build chunk (only while the next time of day's volume is being built) ->
-///  raymarch -> shadow temporal -> shadow filter x2 -> resolve (linear HDR) -> water (only with
-///  `water`: src/water.rs's gate open) -> auto exposure -> bloom down x4 / up x3 -> light shafts
-///  (mask + blur x3, only with `shafts`: src/shaft.rs's gate open) -> tone map -> FXAA / CAS / HUD
+///  raymarch -> shadow temporal -> shadow filter x2 -> resolve (linear HDR) -> shallow-water
+///  steps and water (only with `water`: src/water.rs's gate open) -> auto exposure -> bloom
+///  down x4 / up x3 -> light shafts (mask + blur x3, only with `shafts`: src/shaft.rs's gate
+///  open) -> tone map -> FXAA / CAS / HUD
 fn record_passes(
     r: &mut Renderer,
     p: &Pipelines,
@@ -292,8 +294,14 @@ fn record_passes(
     irr_work: Option<(irradiance::Chunk, &FrameParams)>,
     irr_display: irradiance::Display,
     shafts: bool,
-    water: bool,
+    water: Option<water::SimPlan>,
 ) {
+    #[cfg(dev_tools)]
+    r.set_pass_layout(gpu_diag::PassLayout {
+        sim: water.map_or(0, |s| s.steps as usize),
+        water: usize::from(water.is_some()),
+        shafts: if shafts { 4 } else { 0 },
+    });
     let nd = [Tex::NormalDepth0, Tex::NormalDepth1];
     let hist = [Tex::History0, Tex::History1];
     let prev = 1 - curr;
@@ -312,10 +320,17 @@ fn record_passes(
         &[Tex::Resolved],
         [0; 4],
     );
-    // Still water on World 1's lowest floor (src/water.rs): only while its gate is open; every
-    // later pass then reads its image instead of Resolved (shut: the v1.2.0 frame, untouched)
-    let hdr = if water {
-        r.dispatch(&p.water, &[Tex::Resolved, Tex::Albedo, nd[curr]], &[Tex::WaterHdr], [0; 4]);
+    // Water on World 1's lowest floor (src/water.rs): only while its gate is open - this
+    // frame's shallow-water steps (ping-pong between WaterSim0 / 1; none under F7 or between
+    // two 60 Hz steps), then the water, which reads the state the steps left. Every later pass
+    // then reads its image instead of Resolved (shut: the v1.2.0 frame, untouched)
+    let hdr = if let Some(sim) = water {
+        let state = [Tex::WaterSim0, Tex::WaterSim1];
+        for i in 0..sim.steps {
+            let read = (sim.read + i as usize) % 2;
+            r.dispatch(&p.water_sim, &[state[read]], &[state[1 - read]], sim.consts(i));
+        }
+        r.dispatch(&p.water, &[Tex::Resolved, Tex::Albedo, nd[curr], state[sim.state()]], &[Tex::WaterHdr], [0; 4]);
         Tex::WaterHdr
     } else {
         Tex::Resolved
@@ -454,6 +469,7 @@ fn run() -> Result<()> {
             shaft_mask: pipe(dxil::CS_SHAFT_MASK)?,
             shaft_blur: pipe(dxil::CS_SHAFT_BLUR)?,
             water: pipe(dxil::CS_WATER)?,
+            water_sim: pipe(dxil::CS_WATER_SIM)?,
         }
     };
     drop(code);
@@ -465,8 +481,10 @@ fn run() -> Result<()> {
     let mut probe = AcousticProbe::new();
     // Light-shaft gate of the place the ball is in (World 3 caves, World 1 underground)
     let mut shafts = shaft::Shafts::new();
-    // Still water on World 1's lowest floor: the ripple clock
+    // Water on World 1's lowest floor: the ripple clock and the shallow-water state, and the
+    // ball's contact with it (rings and splash sounds)
     let mut water = water::Water::new();
+    let mut contact = water::Contact::new();
     let mut window_mode = WindowMode::default();
 
     let mut ws = WorldState::load(0, VOXEL_SIZE);
@@ -579,10 +597,24 @@ fn run() -> Result<()> {
         #[cfg(not(dev_tools))]
         let sim_dt = dt;
         for _ in 0..clock.advance(sim_dt) {
+            let vel_before = player.body.vel;
             if player.fixed_step(camera.forward, &ws.field, &mut contacts) {
                 player.respawn(ws.spawn); // fell out of the world
                 camera.reset(ws.spawn);
                 probe.reset();
+            }
+            // into / out of World 1's water: a ring, and a splash over the speed threshold (a
+            // teleport since the last step only takes the new state)
+            let snap = player.take_teleported();
+            let (pos, vel) = (player.body.pos, player.body.vel);
+            if let Some((splash, sound)) = contact.update(ws.index, pos, player.body.radius, vel_before, vel, time, snap) {
+                water.splash(pos, splash);
+                if sound {
+                    match splash {
+                        water::Splash::Entry(v) => audio.trigger(AudioEvent::WaterEntry, v),
+                        water::Splash::Exit(v) => audio.trigger(AudioEvent::WaterExit, v),
+                    }
+                }
             }
         }
         let alpha = clock.alpha();
@@ -597,6 +629,7 @@ fn run() -> Result<()> {
             player.shift(delta);
             camera.warp(delta);
             ws.shift(delta);
+            water.shift(delta);
             // Keep temporal history valid: previous matrices now see the shifted coordinates
             prev_view_proj = prev_view_proj * Mat4::translation(-delta);
             prev_inv_view_proj = Mat4::translation(delta) * prev_inv_view_proj;
@@ -618,11 +651,8 @@ fn run() -> Result<()> {
         if let Some(charge) = ev.dash {
             audio.trigger(AudioEvent::Dash, charge);
         }
-        if ev.impact >= IMPACT_SFX_MIN_SPEED && time - last_impact_sfx >= IMPACT_SFX_COOLDOWN {
-            audio.trigger(AudioEvent::Impact, ev.impact);
-            last_impact_sfx = time;
-        }
         probe.update(&ws.field, player.body.pos, dt);
+        // (the state before the impact: a landing in the water reads it with the event)
         audio.set_state(&AudioState {
             speed: player.speed(),
             grounded: player.effectively_grounded,
@@ -632,7 +662,12 @@ fn run() -> Result<()> {
             focused: input::is_focused(),
             enclosure: probe.enclosure,
             room_size: probe.room_size,
+            wet: water::wading(ws.index, player.body.pos.y, player.body.radius),
         });
+        if ev.impact >= IMPACT_SFX_MIN_SPEED && time - last_impact_sfx >= IMPACT_SFX_COOLDOWN {
+            audio.trigger(AudioEvent::Impact, ev.impact);
+            last_impact_sfx = time;
+        }
 
         let ball_pos = player.render_pos(alpha);
         let ball_rot: Quat = player.render_rot(alpha);
@@ -724,6 +759,11 @@ fn run() -> Result<()> {
         let water_shown = water.fill(&mut params, ws.index, camera.pos.y, water_on, sim_dt);
         #[cfg(not(dev_tools))]
         let _ = water_shown; // (the development title shows it)
+        // its shallow-water steps (none with the gate shut; flat after a warp / respawn / world
+        // switch / resize or as the gate opens; held by F7)
+        let sim_plan = water.sim(&mut params, ball_pos, player.body.radius, sim_dt, reset_history);
+        // (the steps it planned are the ones recorded: the gate shut plans none)
+        debug_assert!(params.water[0] > 0.0 || sim_plan.steps == 0);
         // Dynamic point lights near the camera: the uncollected Shards and the charging ball
         // (none away from them)
         dynlights::fill(&mut params, camera.pos, &view_proj, &ws.shards, time, ball_pos, player.charge_ratio());
@@ -747,7 +787,7 @@ fn run() -> Result<()> {
             irr_chunk.zip(irr_params.as_ref()),
             irr_display,
             params.shaft_tint[3] > 0.0,
-            params.water[0] > 0.0,
+            (params.water[0] > 0.0).then_some(sim_plan),
         );
         renderer.end_frame(vsync)?;
 
