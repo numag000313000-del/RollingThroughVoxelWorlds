@@ -70,6 +70,14 @@ cbuffer FrameParams : register(b0)
     // ---- Light shafts (exp/cave-lightshafts; src/shaft.rs): _ShaftTint.w 0 = none ----
     float4 _ShaftSun;          // CSShaftBlur: the direction to the sun in clip space (x, y, w; z unused), the homogeneous point the streaks run from
     float4 _ShaftTint;         // CSToneMap: rgb tint (linear, luminance 1), w strength x gate (0: the shaft passes did not run this frame)
+
+    // ---- Still water on World 1's lowest floor (exp/w1-underground-water; src/water.rs) ----
+    float4 _WaterParams;       // CSWater: x gate (blend weight; 0: CSWater did not run and the later passes read Resolved), y ripple time (s, wraps every 100 s, held by F7), z the reflection's share by the eye height over the water (0 at the surface), w the shallow-water waves' weight (0: CSWaterSim holds no state yet)
+    // Shallow-water waves (CSWaterSim; src/water.rs). Rows of zeros while the gate is shut
+    float4 _WaterGrid;         // CSWaterSim / CSWater: xy the grid's origin cell (x, z: whole cells of WATER_SIM_DX, texel (0, 0)), z steps this frame, w the time since the last step (s: CSWater carries the heights ahead by it)
+    float4 _WaterSeg;          // CSWaterSim: the ball's path over this frame's steps (xz from, xz to; m)
+    float4 _WaterSrc;          // CSWaterSim: x wake amplitude (m; 0: none), y its width (m), z ring amplitude (m, signed: < 0 a crater), w ring width (m)
+    float4 _WaterRing;         // CSWaterSim: xy the ring's centre (x, z; m; the first step of a frame whose flags hold the ring), zw unused
 };
 
 // Per-pass root constants (4 x 32-bit)

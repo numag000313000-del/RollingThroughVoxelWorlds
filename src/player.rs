@@ -120,6 +120,9 @@ pub struct Player {
     pub ground_normal: Vec3,
     pub status: &'static str,
     events: PlayerEvents,
+    /// Teleported (respawn) since the last take_teleported: the water contact snaps to the new
+    /// place instead of firing a splash
+    teleported: bool,
 }
 
 impl Player {
@@ -146,6 +149,7 @@ impl Player {
             ground_normal: Vec3::UP,
             status: "READY",
             events: PlayerEvents::default(),
+            teleported: true,
         }
     }
 
@@ -164,6 +168,12 @@ impl Player {
         self.release_boost_requested = false;
         self.jump_requested = false;
         self.body.take_ground_contacts();
+        self.teleported = true;
+    }
+
+    /// Whether the ball was teleported since the last call
+    pub fn take_teleported(&mut self) -> bool {
+        std::mem::take(&mut self.teleported)
     }
 
     /// Floating-origin shift: move position only, keep velocity / spin / rotation.

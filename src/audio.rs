@@ -39,6 +39,7 @@ pub struct AudioShared {
     tod: AtomicU32,
     enclosure: AtomicU32,
     room_size: AtomicU32,
+    wet: AtomicU32,
     muted: AtomicBool,
     focused: AtomicBool,
     event_count: [AtomicU32; EVENT_COUNT],
@@ -71,6 +72,7 @@ impl AudioShared {
             tod: AtomicU32::new(0),
             enclosure: AtomicU32::new(0),
             room_size: AtomicU32::new(0.5f32.to_bits()),
+            wet: AtomicU32::new(0),
             muted: AtomicBool::new(false),
             focused: AtomicBool::new(true),
             event_count: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -103,6 +105,7 @@ impl AudioShared {
             mix_mute: self.mix_mute.load(Ordering::Relaxed),
             enclosure: f(&self.enclosure),
             room_size: f(&self.room_size),
+            wet: f(&self.wet),
             events,
         }
     }
@@ -119,6 +122,8 @@ pub struct AudioState {
     /// acoustics::AcousticProbe output (0 open .. 1 enclosed / 0 tight .. 1 huge)
     pub enclosure: f32,
     pub room_size: f32,
+    /// How deep the ball wades in water (src/water.rs wading): 0 dry .. 1
+    pub wet: f32,
 }
 
 pub struct Audio {
@@ -153,6 +158,7 @@ impl Audio {
         sh.focused.store(s.focused, Ordering::Relaxed);
         sh.enclosure.store(f32_bits(s.enclosure), Ordering::Relaxed);
         sh.room_size.store(f32_bits(s.room_size), Ordering::Relaxed);
+        sh.wet.store(f32_bits(s.wet), Ordering::Relaxed);
     }
 
     pub fn trigger(&self, event: AudioEvent, strength: f32) {

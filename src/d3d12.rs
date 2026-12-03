@@ -9,7 +9,7 @@ use windows::Win32::Foundation::{CloseHandle, BOOL, HANDLE, HWND};
 use windows::Win32::Graphics::Direct3D::{ID3DBlob, D3D_FEATURE_LEVEL_11_0};
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::{
-    DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
+    DXGI_FORMAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16_FLOAT, DXGI_FORMAT_R32G32B32A32_FLOAT, DXGI_FORMAT_R8G8B8A8_UNORM,
     DXGI_FORMAT_R8_UNORM, DXGI_FORMAT_UNKNOWN,
     DXGI_SAMPLE_DESC,
 };
@@ -162,9 +162,25 @@ pub struct FrameParams {
     /// streaks of CSShaftBlur run from
     pub shaft_sun: [f32; 4],
     /// rgb tint (linear, luminance 1; CSToneMap), w strength x gate (0: the shaft passes are
-    /// not recorded this frame and the tone map skips them). The cbuffer ends here: 1088 B (the
-    /// struct is padded to its 256 B alignment)
+    /// not recorded this frame and the tone map skips them)
     pub shaft_tint: [f32; 4],
+
+    // ---- Still water on World 1's lowest floor (src/water.rs; exp/w1-underground-water) ----
+    /// CSWater: x gate (blend weight; 0: CSWater is not recorded this frame and the later
+    /// passes read Resolved), y ripple time (s, wraps every 100 s, held by F7), z the
+    /// reflection's share by the eye height over the water (0 at the surface), w the
+    /// shallow-water waves' weight (0: CSWaterSim holds no state yet)
+    pub water: [f32; 4],
+    /// Shallow-water waves (CSWaterSim; src/water.rs), zeros while the gate is shut: xy the
+    /// grid's origin cell (x, z), z steps this frame, w the time since the last step (s)
+    pub water_grid: [f32; 4],
+    /// The ball's path over this frame's steps (xz from, xz to; m)
+    pub water_seg: [f32; 4],
+    /// x wake amplitude (m), y its width (m), z ring amplitude (m, signed), w ring width (m)
+    pub water_src: [f32; 4],
+    /// xy the ring's centre (x, z; m), zw unused. The cbuffer ends here: 1168 B (the struct is
+    /// padded to its 256 B alignment)
+    pub water_ring: [f32; 4],
 }
 
 const _: () = assert!(size_of::<FrameParams>() == 1280);
@@ -193,6 +209,11 @@ const _: () = {
     assert!(offset_of!(FrameParams, look_glow) == 1040);
     assert!(offset_of!(FrameParams, shaft_sun) == 1056);
     assert!(offset_of!(FrameParams, shaft_tint) == 1072);
+    assert!(offset_of!(FrameParams, water) == 1088);
+    assert!(offset_of!(FrameParams, water_grid) == 1104);
+    assert!(offset_of!(FrameParams, water_seg) == 1120);
+    assert!(offset_of!(FrameParams, water_src) == 1136);
+    assert!(offset_of!(FrameParams, water_ring) == 1152);
 };
 
 /// Intermediate textures. Index into `Targets::tex`.
@@ -229,8 +250,15 @@ pub enum Tex {
     /// (mask -> 0, blur 0 -> 1 -> 0 -> 1; the tone map reads 1)
     Shaft0,
     Shaft1,
+    /// The resolved image with the water (src/water.rs: CSWater, World 1 underground); the later
+    /// passes read it instead of Resolved while the water's gate is open
+    WaterHdr,
+    /// Shallow-water waves (src/water.rs: CSWaterSim): a fixed WATER_SIM_N^2 grid around the
+    /// ball, RG16F (x height, y its rate; a pillar cell: y WATER_SIM_SOLID), ping-pong
+    WaterSim0,
+    WaterSim1,
 }
-const TEX_COUNT: usize = 23;
+const TEX_COUNT: usize = 26;
 
 impl Tex {
     /// Size for the given output and internal resolutions
@@ -245,6 +273,9 @@ impl Tex {
         if matches!(self, Tex::Exposure0 | Tex::Exposure1) {
             return (1, 1);
         }
+        if matches!(self, Tex::WaterSim0 | Tex::WaterSim1) {
+            return (crate::water::SIM_N as u32, crate::water::SIM_N as u32);
+        }
         let base = if self == Tex::Output { out } else { internal };
         (base.0.div_ceil(div).max(1), base.1.div_ceil(div).max(1))
     }
@@ -254,6 +285,7 @@ impl Tex {
             // (fp16 stalled the slow adaptation: a step of ~1 % of the gap is below its precision)
             Tex::Exposure0 | Tex::Exposure1 => DXGI_FORMAT_R32G32B32A32_FLOAT,
             Tex::Shaft0 | Tex::Shaft1 => DXGI_FORMAT_R16_FLOAT,
+            Tex::WaterSim0 | Tex::WaterSim1 => DXGI_FORMAT_R16G16_FLOAT,
             _ => DXGI_FORMAT_R16G16B16A16_FLOAT,
         }
     }
@@ -281,6 +313,9 @@ impl Tex {
         Tex::Exposure1,
         Tex::Shaft0,
         Tex::Shaft1,
+        Tex::WaterHdr,
+        Tex::WaterSim0,
+        Tex::WaterSim1,
     ];
 }
 
@@ -1096,6 +1131,13 @@ impl Renderer {
         for &t in uavs {
             self.uav_dirty[t as usize] = true;
         }
+    }
+
+    /// Development builds: the gated passes of the frame being recorded (the title's per-pass
+    /// times)
+    #[cfg(dev_tools)]
+    pub fn set_pass_layout(&mut self, layout: crate::gpu_diag::PassLayout) {
+        self.diag.set_layout(self.slot, layout);
     }
 
     /// Development builds: copy the auto-exposure state `t` (just written) into this slot's

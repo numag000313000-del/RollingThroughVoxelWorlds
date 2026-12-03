@@ -9,9 +9,31 @@ use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32A32_FLOAT;
 use crate::d3d12::{create_buffer, weak_ref};
 
 /// GPU timestamps per frame slot: frame start, one after every dispatch, frame end
-const STAMPS_PER_SLOT: u32 = 24;
+const STAMPS_PER_SLOT: u32 = 32;
 /// Per-segment GPU times kept in `pass_ms` (dispatches + final copy/present)
 pub const MAX_PASS_TIMES: usize = STAMPS_PER_SLOT as usize - 1;
+
+/// The gated passes one frame recorded (main.rs record_passes): the shallow-water steps and
+/// the water pass (after the resolve), the light-shaft passes (after the bloom)
+#[derive(Clone, Copy, Default, Debug, PartialEq)]
+pub struct PassLayout {
+    pub sim: usize,
+    pub water: usize,
+    pub shafts: usize,
+}
+
+/// Segments of a frame with no gated pass: the irradiance update, raymarch, shadow temporal,
+/// shadow filter x2, resolve, auto exposure, bloom x7, tone map, CAS, copy / present
+pub const BASE_SEGMENTS: usize = 17;
+
+impl PassLayout {
+    pub fn segments(&self) -> usize {
+        BASE_SEGMENTS + self.sim + self.water + self.shafts
+    }
+}
+// The longest frame (every shallow-water step, the water and the shafts): every segment has
+// its timestamp
+const _: () = assert!(MAX_PASS_TIMES >= BASE_SEGMENTS + crate::water::SIM_MAX_STEPS as usize + 1 + 4);
 
 /// Read-back buffers of one in-flight frame slot
 struct SlotReadback {
@@ -19,6 +41,8 @@ struct SlotReadback {
     stamps: ID3D12Resource,
     /// Timestamps that frame wrote (0: nothing to read, e.g. after a bake)
     stamp_count: u32,
+    /// Its gated passes
+    layout: PassLayout,
     /// That frame's auto-exposure state
     exposure: ID3D12Resource,
     exposure_copied: bool,
@@ -35,6 +59,8 @@ pub struct GpuDiag {
     /// That frame's GPU time per dispatch in recording order, then the final copy/present
     pub pass_ms: [f32; MAX_PASS_TIMES],
     pub pass_count: usize,
+    /// That frame's gated passes (None: a frame of another shape, e.g. a bake)
+    pub layout: Option<PassLayout>,
     /// GPU time of the last bake: [CSBakeSdf, CSBakeSkyVis] and the irradiance build, in ms
     pub bake_ms: [f32; 2],
     pub bake_irr_ms: f32,
@@ -61,6 +87,7 @@ impl GpuDiag {
                 Ok(SlotReadback {
                     stamps: readback(8 * STAMPS_PER_SLOT as u64)?,
                     stamp_count: 0,
+                    layout: PassLayout::default(),
                     exposure: readback(256)?,
                     exposure_copied: false,
                 })
@@ -74,6 +101,7 @@ impl GpuDiag {
             gpu_ms: 0.0,
             pass_ms: [0.0; MAX_PASS_TIMES],
             pass_count: 0,
+            layout: None,
             bake_ms: [0.0; 2],
             bake_irr_ms: 0.0,
             exposure_state: [0.0; 4],
@@ -104,6 +132,7 @@ impl GpuDiag {
                             self.pass_ms[i] = self.to_ms(ts[i], ts[i + 1]);
                         }
                         self.pass_count = n - 1;
+                        self.layout = (s.layout.segments() == n - 1).then_some(s.layout);
                     }
                     s.stamps.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
                 }
@@ -118,6 +147,11 @@ impl GpuDiag {
                 }
             }
         }
+    }
+
+    /// The gated passes of the frame being recorded in `slot`
+    pub fn set_layout(&mut self, slot: usize, layout: PassLayout) {
+        self.slots[slot].layout = layout;
     }
 
     /// Frame start (recording has begun): the first timestamp
@@ -207,5 +241,21 @@ impl GpuDiag {
             }
         }
         self.slots[slot].stamp_count = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pass_layout_segments() {
+        assert_eq!(PassLayout::default().segments(), 17);
+        assert_eq!(PassLayout { sim: 0, water: 1, shafts: 0 }.segments(), 18);
+        assert_eq!(PassLayout { sim: 0, water: 0, shafts: 4 }.segments(), 21);
+        assert_eq!(PassLayout { sim: 2, water: 1, shafts: 4 }.segments(), 24);
+        // the longest frame keeps a timestamp for every segment
+        let longest = PassLayout { sim: crate::water::SIM_MAX_STEPS as usize, water: 1, shafts: 4 };
+        assert!(longest.segments() <= MAX_PASS_TIMES);
     }
 }

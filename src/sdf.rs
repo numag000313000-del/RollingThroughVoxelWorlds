@@ -213,6 +213,25 @@ impl Field {
         None
     }
 
+    /// Development builds' Y: a spot on World 1's lowest floor (y = -128, under the water of
+    /// src/water.rs) near `around`, the ball 1.35 m over the floor (it drops in): an open place
+    /// of the hall, at least 2.5 m from the pillars, under at least 6 m of air.
+    #[cfg(dev_tools)]
+    pub fn find_flooded_spot(&self, around: Vec3) -> Option<Vec3> {
+        let floor = crate::water::FLOOR_Y;
+        for (radius, count) in [(0.0f32, 1), (8.0, 8), (16.0, 12), (28.0, 16), (44.0, 20), (64.0, 24), (88.0, 28)] {
+            for a in 0..count {
+                let ang = TWO_PI * a as f32 / count as f32;
+                let (x, z) = (around.x + ang.cos() * radius, around.z + ang.sin() * radius);
+                // (the floor plane is part of the distance: 3 m up, >= 2.5 m means pillars >= 2.5 m away)
+                if [3.0f32, 6.0].iter().all(|&h| self.sdf(Vec3::new(x, floor + h, z)) >= 2.5) {
+                    return Some(Vec3::new(x, floor + 1.35, z));
+                }
+            }
+        }
+        None
+    }
+
     /// Room for the ball around a debug warp spot. The Menger distance is metric (>= 1.1 m at
     /// the spot and 2.5 m above it); the Gyroid field is not (a 14 m cave peaks at ~0.6), so
     /// for the roofed caves the air is probed at points 1.2 m around and 2.5 m above instead.

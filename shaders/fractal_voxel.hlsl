@@ -67,6 +67,11 @@ Texture2D<float>    _ShaftSrc      : register(t0); // CSShaftBlur: the previous 
 RWTexture2D<float>  _ShaftOut      : register(u0); // CSShaftMask / CSShaftBlur
 Texture2D<float>    _ShaftIn       : register(t6); // CSToneMap: the finished shafts (Shaft1)
 Texture2D<float4>   _ShaftDepthIn  : register(t7); // CSToneMap: Albedo (a: hit distance, <= 0 sky)
+// ---- Still water on World 1's lowest floor (exp/w1-underground-water): CSWater, after CSResolve ----
+Texture2D<float4>   _WaterHdrIn    : register(t0); // Resolved (linear HDR, a: the veil's distance weight)
+Texture2D<float4>   _WaterAlbedoIn : register(t1); // Albedo (rgb exactly 1: ball / crystal; a: hit distance, <= 0 sky)
+Texture2D<float4>   _WaterNormalIn : register(t2); // NormalDepth of this frame (rgb: the surface normal)
+RWTexture2D<float4> _WaterOut      : register(u0); // WaterHdr: the image every later pass reads
 
 // ---- CSCAS (full resolution) ----
 Texture2D<float4>   _PreSharpColorIn : register(t0);
@@ -3088,6 +3093,619 @@ void CSResolve(uint3 id : SV_DispatchThreadID)
     finalLinear += BeamGlow(ro, rd, hitT);
 
     _PreSharpColorOut[id.xy] = float4(max(finalLinear, 0.0), VeilFarAlpha(hitT)); // linear HDR (bloom, then CSToneMap)
+}
+
+// =========================================================================
+// Kernel 3b: still water on World 1's lowest floor (exp/w1-underground-water, src/water.rs)
+// =========================================================================
+// A flat, shallow water surface over the floor of World 1's lowest halls: the y = -128 floor
+// plane under the whole Menger. No terrain lies below it and the water layer holds no step
+// (every column is pillar or open from the floor up through the surface; the lowest face above
+// the floor is 0.44 m over the water), so the water exists nowhere else and never hangs as a
+// film in a shaft. Visual only: the physics never sees it. Added in linear HDR after CSResolve
+// (the raymarch and the resolve are untouched) by a pass that runs only while src/water.rs's
+// gate is open (World 1 underground); its output then replaces Resolved for every later pass.
+// Per pixel whose view ray crosses the plane before its hit:
+//  - band-limited ripples: each wave fades out by the pixel footprint (the fine ones first)
+//    before it could alias, the fine octave only near the camera (one ray per pixel and no
+//    TAA: nothing may flicker)
+//  - the bottom through the water: the resolved image moved by the ripples' share of the
+//    refraction (the moved sample must lie under the water too), tile grooves on the submerged
+//    terrain alone (box-filtered over the footprint, faded to their mean far away), teal
+//    absorption over the refracted path and the water's own in-scatter
+//  - a one-bounce reflection marched through the Menger alone (the floor plane left out: the
+//    reflected rays point up), lit by the irradiance volume with the halls' deep darkening,
+//    the sun and the dynamic lights, the ball analytic, in the cave haze; mixed in by Fresnel
+//  - near the water (the eye less than ~0.6 m over it, src/water.rs) the reflection fades out
+//    to the plain tinted water; pixels whose near-plane point is under the water get the tint
+// The alpha (the optical veil's distance weight) is passed through.
+static const float WATER_Y = -127.65;            // m: the surface, 0.35 m over the floor
+static const float WATER_FLOOR_Y = -128.0;       // World 1's lowest floor (the floor plane)
+// Tiles on the submerged terrain: half the finest Menger hole (128 / 162 m) on the Menger's own
+// lattice (x, z from 32 m, y from the floor), so the joints meet the block edges; whole in the
+// 256 m floating-origin shift (324 tiles)
+static const float WATER_TILE = 0.79012346;
+static const float WATER_GROUT_WIDTH = 0.045;    // share of a tile (3.6 cm)
+static const float WATER_GROUT_DARK = 0.18;      // albedo reduction inside a groove
+static const float WATER_GROUT_FADE_LO = 0.35;   // pixel footprint (tiles): the grooves fade to
+static const float WATER_GROUT_FADE_HI = 0.7;    // their mean coverage over this range
+// Ripples: a wave fades by wavelength / pixel footprint, gone at 2 (Nyquist), whole from 4
+static const float WATER_BAND_LO = 2.0;
+static const float WATER_BAND_HI = 4.0;
+static const float WATER_DETAIL_NEAR = 4.0;      // m: the fine octave whole up to here,
+static const float WATER_DETAIL_FAR = 8.0;       // gone from here
+// Waves: (m, n) whole cycles per 256 m along x / z (seamless across the floating-origin shift;
+// the wavelength is 256 / |(m, n)|), slope amplitude, frequency (Hz: whole multiples of 0.01,
+// so src/water.rs wraps the time every 100 s without a jump; slow, ~1/3 of deep-water
+// dispersion). 0-2: the base swell (1.5-3 m), 3-4: the fine octave (0.4-0.8 m)
+static const float4 WATER_WAVE_0 = float4(79.0, 59.0, 0.016, 0.26);
+static const float4 WATER_WAVE_1 = float4(-61.0, 119.0, 0.013, 0.31);
+static const float4 WATER_WAVE_2 = float4(159.0, -46.0, 0.010, 0.34);
+static const float4 WATER_WAVE_3 = float4(-250.0, -260.0, 0.010, 0.50);
+static const float4 WATER_WAVE_4 = float4(420.0, -310.0, 0.007, 0.60);
+// Grazing views calm down further (the reflection's distortion grows as the view flattens):
+// the slopes x WATER_GRAZE_MIN at a flat view, whole from -rd.y = WATER_GRAZE_HI
+static const float WATER_GRAZE_LO = 0.04;
+static const float WATER_GRAZE_HI = 0.30;
+static const float WATER_GRAZE_MIN = 0.35;
+// Teal water: absorption (1/m; red the most) and the single-scatter albedo of the water body
+static const float3 WATER_SIGMA = float3(1.5, 0.50, 0.60);
+static const float3 WATER_SCATTER = float3(0.010, 0.060, 0.055);
+static const float WATER_F0 = 0.02;              // Schlick, water
+static const float WATER_ETA = 0.7502;           // air / water (1 / 1.333)
+static const float WATER_PATH_MAX = 3.0;         // m: the longest path through the water counted
+static const float WATER_SHIFT_MAX = 24.0;       // pixels: the refraction's largest image shift
+static const int WATER_REFL_STEPS = 24;          // the reflection march (the Menger alone)
+static const float WATER_REFL_MAX = 180.0;       // m: its range
+static const int WATER_SUN_STEPS = 20;           // its sun visibility (the baked distance volume)
+
+// Band limit of one wave: 0 where it would alias (wavelength / footprint <= 2), 1 from 4
+float WaterBand(float wavelength, float footprint)
+{
+    return smoothstep(WATER_BAND_LO, WATER_BAND_HI, wavelength / max(footprint, 1e-4));
+}
+
+// Slope (dh/dx, dh/dz) of wave w at xz and time t (s), band-limited by the footprint (m)
+float2 WaterWaveSlope(float4 w, float2 xz, float t, float footprint)
+{
+    float k = length(w.xy);
+    float ph = 6.2831853 * frac(dot(w.xy, xz) * (1.0 / 256.0) - w.w * t);
+    return w.xy * (w.z * WaterBand(256.0 / k, footprint) * cos(ph) / k);
+}
+
+// The ripple normal at xz: `footprint` the pixel's footprint on the water (m), `dist` its
+// distance, `flat` = -rd.y (the view's slope onto the water), `extra` the shallow-water waves'
+// slope (WaterSimSlope, already band-limited): calmed with the ripples at grazing views
+float3 WaterNormal(float2 xz, float t, float footprint, float dist, float flat, float2 extra)
+{
+    float2 s = WaterWaveSlope(WATER_WAVE_0, xz, t, footprint)
+             + WaterWaveSlope(WATER_WAVE_1, xz, t, footprint)
+             + WaterWaveSlope(WATER_WAVE_2, xz, t, footprint) + extra;
+    float near = 1.0 - smoothstep(WATER_DETAIL_NEAR, WATER_DETAIL_FAR, dist);
+    [branch]
+    if (near > 0.0)
+    {
+        s += (WaterWaveSlope(WATER_WAVE_3, xz, t, footprint) + WaterWaveSlope(WATER_WAVE_4, xz, t, footprint)) * near;
+    }
+    s *= lerp(WATER_GRAZE_MIN, 1.0, smoothstep(WATER_GRAZE_LO, WATER_GRAZE_HI, flat));
+    return normalize(float3(-s.x, 1.0, -s.y));
+}
+
+// Coverage of one family of grooves (a pulse WATER_GROUT_WIDTH wide centred on every whole u)
+// over a box footprint w (tiles): the exact box filter of the pulse train, faded to its mean
+// as the footprint grows (no moire far away)
+float WaterGroutLine(float u, float w)
+{
+    float g = WATER_GROUT_WIDTH;
+    float h = max(w, 1e-3) * 0.5;
+    float a = u + 0.5 * g - h;
+    float b = u + 0.5 * g + h;
+    float ia = floor(a) * g + min(frac(a), g);
+    float ib = floor(b) * g + min(frac(b), g);
+    return lerp((ib - ia) / (2.0 * h), g, smoothstep(WATER_GROUT_FADE_LO, WATER_GROUT_FADE_HI, w));
+}
+
+// Albedo factor of the tile grooves at p on a face with the axis normal na; w: footprint (tiles)
+float WaterGrout(float3 p, float3 na, float w)
+{
+    float3 u = (p - float3(32.0, WATER_FLOOR_Y, 32.0)) * (1.0 / WATER_TILE);
+    float2 uv = (abs(na.y) > 0.5) ? u.xz : ((abs(na.x) > 0.5) ? u.zy : u.xy);
+    float cu = WaterGroutLine(uv.x, w);
+    float cv = WaterGroutLine(uv.y, w);
+    return 1.0 - WATER_GROUT_DARK * (1.0 - (1.0 - cu) * (1.0 - cv));
+}
+
+// World 1's Menger levels (its preset's iterations; src/water.rs tests that they match)
+static const int WATER_MENGER_LEVELS = 4;
+
+// One Menger level at scale s: the cross of holes it carves (q: cell coordinates)
+float WaterMengerLevel(float3 q, float s)
+{
+    float3 a = abs(q * s);
+    a = 1.0 - abs(a - 2.0 * floor(a * 0.5) - 1.0);
+    float3 r = abs(1.0 - 3.0 * a);
+    float da = max(r.x, r.y);
+    float db = max(r.y, r.z);
+    float dc = max(r.z, r.x);
+    return (min(da, min(db, dc)) - 1.0) / (3.0 * s);
+}
+
+// World 1's Menger without its floor plane and the LOD fade (EvaluateMengerLod's loop unrolled,
+// kept apart so that the raymarch's code stays as it is). The levels only carve, so the distance
+// over all but the finest is a lower bound of the whole: over 2 m it is a safe step as it is and
+// the finest level (holes of 1.58 m) is skipped
+float WaterMengerSDF(float3 wp)
+{
+    float3 p;
+    p.x = RepeatCentered(wp.x + 32.0, MENGER_CELL_SIZE);
+    p.z = RepeatCentered(wp.z + 32.0, MENGER_CELL_SIZE);
+    p.y = wp.y + MENGER_HALF_CELL;
+    float3 q = p / MENGER_HALF_CELL;
+    float d = sdBox(q, float3(1.0, 1.0, 1.0));
+    float s = 1.0;
+    [unroll]
+    for (int m = 0; m < WATER_MENGER_LEVELS - 1; m++)
+    {
+        d = max(d, WaterMengerLevel(q, s));
+        s *= 3.0;
+    }
+    [branch]
+    if (d * MENGER_HALF_CELL < 2.0)
+    {
+        d = max(d, WaterMengerLevel(q, s));
+    }
+    return d * MENGER_HALF_CELL;
+}
+
+// A pillar at the water's height: World 1's Menger cut at WATER_Y, every level (the 2D section
+// only - y is a constant, so the compiler folds that axis away). Nothing under the water
+// changes with height (src/water.rs), so this is the solid / open mask of the whole layer:
+// CSWaterSim's solid cells and CSWater's far floor
+bool WaterPillar(float2 xz)
+{
+    float3 q = float3(RepeatCentered(xz.x + 32.0, MENGER_CELL_SIZE), WATER_Y + MENGER_HALF_CELL,
+                      RepeatCentered(xz.y + 32.0, MENGER_CELL_SIZE)) / MENGER_HALF_CELL;
+    float d = sdBox(q, float3(1.0, 1.0, 1.0));
+    float s = 1.0;
+    [unroll]
+    for (int m = 0; m < WATER_MENGER_LEVELS; m++)
+    {
+        d = max(d, WaterMengerLevel(q, s));
+        s *= 3.0;
+    }
+    return d <= 0.0;
+}
+
+// ---- Shallow-water waves (CSWaterSim) --------------------------------------------------
+// The damped wave equation of shallow water, d2(eta)/dt2 = c^2 lap(eta) - gamma d(eta)/dt with
+// c = sqrt(g h) = 1.85 m/s over the 0.35 m of water, on a WATER_SIM_N^2 grid of WATER_SIM_DX
+// cells around the ball (src/water.rs moves its origin by whole cells; the step after a move
+// reads the previous state shifted by those cells, and cells new at the edge start flat).
+// Fixed steps of WATER_SIM_DT (symplectic Euler: c dt / dx = 0.124, stable up to 1/sqrt(2)).
+// State (RG16F): x the height eta over the still surface (m), y its rate (m/s). A pillar cell
+// (WaterPillar: the Menger cut at the water's height) holds eta 0 and y WATER_SIM_SOLID; its
+// fluid neighbours take their own eta for it (Neumann: d(eta)/dn = 0), so the waves reflect
+// off the pillars and bend round them. An absorbing band along the edge, clamps and a NaN
+// guard. The sources add no net volume: the ball's wake (its waterline bump moved along this
+// step's part of its path - what it pushes up ahead it takes from behind; faster than c the
+// wavefronts trail it in a V) and the entry / exit ring (a Mexican hat)
+static const int WATER_SIM_N = 256;
+static const float WATER_SIM_DX = 0.25;          // m: 64 m across
+static const float WATER_SIM_DT = 0.016666668;   // s (1 / 60)
+static const float WATER_SIM_C2 = 3.43355;       // g h (m2 / s2): 9.81 x 0.35
+static const float WATER_SIM_DAMP = 0.5;         // 1/s: a ring fades over a few seconds
+static const float WATER_SPONGE_CELLS = 16.0;    // the absorbing band along the edge (4 m)
+static const float WATER_SPONGE_DAMP = 12.0;     // 1/s at the edge
+static const float WATER_ETA_MAX = 0.12;         // m
+static const float WATER_RATE_MAX = 1.0;         // m/s
+static const float WATER_SIM_SOLID = 4.0;        // a pillar cell's y (out of the rate's range)
+static const int WATER_SIM_CLEAR = 1;            // step flags (the root constants' z): start flat,
+static const int WATER_SIM_RING = 2;             // add the ring
+// CSWater: the waves' slope fades out from the absorbing band over this many cells further in,
+// is drawn this many times as steep (a few cm of height on 0.35 m of water would hardly bend
+// the floor's image or the reflections), clamped to this length, and has a shortest wavelength
+// of 4 cells for the band limit
+static const float WATER_SIM_FADE_CELLS = 24.0;
+static const float WATER_SIM_SLOPE_GAIN = 3.0;
+static const float WATER_SIM_SLOPE_MAX = 0.25;
+
+Texture2D<float2>   _WaterSimIn    : register(t0); // CSWaterSim: the previous state
+RWTexture2D<float2> _WaterSimOut   : register(u0); // CSWaterSim: the next state
+Texture2D<float2>   _WaterSimState : register(t3); // CSWater: the current state
+
+// The previous state at cell c of this step's grid (0 off the old grid or when starting flat)
+float2 WaterSimPrev(int2 c, int2 shift, bool clear)
+{
+    int2 s = c + shift;
+    [branch]
+    if (clear || any((uint2)s >= (uint)WATER_SIM_N)) return float2(0.0, 0.0);
+    return _WaterSimIn.Load(int3(s, 0));
+}
+
+// The ball's waterline bump (a Gaussian of width w) stretched along len and centred on centre
+float WaterWakeBump(float2 p, float2 centre, float2 len, float w)
+{
+    float2 h = 0.5 * len;
+    float2 q = p - centre;
+    float2 d = q - h * clamp(dot(q, h) / max(dot(h, h), 1e-8), -1.0, 1.0);
+    return exp(-dot(d, d) / (w * w));
+}
+
+// One step (root constants: the previous state's shift in cells, flags, the step's index)
+[numthreads(8, 8, 1)]
+void CSWaterSim(uint3 id : SV_DispatchThreadID)
+{
+    int2 c = int2(id.xy);
+    if (any(c >= WATER_SIM_N)) return;
+    int2 shift = int2(_StepSize, _PassPad.x);
+    int flags = _PassPad.y;
+    bool clear = (flags & WATER_SIM_CLEAR) != 0;
+    // (cell centres are exact in float: the mask is the same cell for cell after any shift)
+    float2 xz = (_WaterGrid.xy + float2(c) + 0.5) * WATER_SIM_DX;
+    [branch]
+    if (WaterPillar(xz))
+    {
+        _WaterSimOut[c] = float2(0.0, WATER_SIM_SOLID);
+        return;
+    }
+    float2 s = WaterSimPrev(c, shift, clear);
+    float eta = s.x;
+    float rate = s.y;
+    // Laplacian: a pillar neighbour counts as this cell; off the grid the surface is still
+    float lap = 0.0;
+    [unroll]
+    for (int k = 0; k < 4; k++)
+    {
+        int2 o = (k < 2) ? int2(k * 2 - 1, 0) : int2(0, k * 2 - 5);
+        float2 n = WaterSimPrev(c + o, shift, clear);
+        lap += (n.y > 2.0) ? 0.0 : n.x - eta;
+    }
+    lap *= 1.0 / (WATER_SIM_DX * WATER_SIM_DX);
+    // the absorbing band: the damping rises toward the edge, where the height relaxes to 0
+    int2 e2 = min(c, WATER_SIM_N - 1 - c);
+    float sp = saturate(1.0 - float(min(e2.x, e2.y)) / WATER_SPONGE_CELLS);
+    sp *= sp;
+    rate = (rate + WATER_SIM_DT * WATER_SIM_C2 * lap) / (1.0 + WATER_SIM_DT * (WATER_SIM_DAMP + WATER_SPONGE_DAMP * sp));
+    eta = (eta + WATER_SIM_DT * rate) / (1.0 + WATER_SIM_DT * WATER_SPONGE_DAMP * 0.5 * sp);
+    // the wake: the bump moved over this step's part of the path (the same shape at both ends)
+    [branch]
+    if (_WaterSrc.x > 0.0)
+    {
+        float steps = max(_WaterGrid.z, 1.0);
+        float2 a = lerp(_WaterSeg.xy, _WaterSeg.zw, float(_PassPad.z) / steps);
+        float2 b = lerp(_WaterSeg.xy, _WaterSeg.zw, float(_PassPad.z + 1) / steps);
+        eta += _WaterSrc.x * (WaterWakeBump(xz, b, b - a, _WaterSrc.y) - WaterWakeBump(xz, a, b - a, _WaterSrc.y));
+    }
+    // the ring: (1 - r^2) exp(-r^2) holds no net volume
+    [branch]
+    if ((flags & WATER_SIM_RING) != 0)
+    {
+        float2 q = (xz - _WaterRing.xy) / _WaterSrc.w;
+        float r2 = dot(q, q);
+        eta += _WaterSrc.z * (1.0 - r2) * exp(-r2);
+    }
+    // clamps; NaN / Inf start over flat (every comparison with NaN fails)
+    eta = (abs(eta) < 1.0) ? clamp(eta, -WATER_ETA_MAX, WATER_ETA_MAX) : 0.0;
+    rate = (abs(rate) < 100.0) ? clamp(rate, -WATER_RATE_MAX, WATER_RATE_MAX) : 0.0;
+    _WaterSimOut[c] = float2(eta, rate);
+}
+
+// CSWater: the waves' slope (d(eta)/dx, d(eta)/dz) at xz, 0 off the grid. Central differences
+// on the cells (a pillar neighbour taken as the cell itself, as CSWaterSim has it), bilinear
+// over the four cells round xz - the fluid ones only, so nothing is filtered across a pillar's
+// marker - with every height carried `ahead` seconds by its rate to the frame's time. Faded
+// out toward the absorbing band and clamped
+float2 WaterSimSlope(float2 xz, float ahead)
+{
+    float2 g = xz * (1.0 / WATER_SIM_DX) - _WaterGrid.xy - 0.5; // texel-centre coordinates
+    float edge = min(min(g.x, g.y), float(WATER_SIM_N - 1) - max(g.x, g.y));
+    float fade = smoothstep(WATER_SPONGE_CELLS, WATER_SPONGE_CELLS + WATER_SIM_FADE_CELLS, edge);
+    [branch]
+    if (fade <= 0.0) return float2(0.0, 0.0);
+    float2 b = floor(g);
+    float2 f = g - b;
+    // the 4 x 4 cells b - 1 .. b + 2: four gathers of the heights and four of the rates
+    // (gather k covers the 2 x 2 block at o = 2 (k & 1, k >> 1): w (0, 0), z (1, 0), x (0, 1), y (1, 1))
+    float hgt[16];
+    bool wall[16];
+    [unroll]
+    for (int k = 0; k < 4; k++)
+    {
+        int2 o = int2(k & 1, k >> 1) * 2;
+        float2 uv = (b + float2(o)) * (1.0 / WATER_SIM_N);
+        float4 e4 = _WaterSimState.GatherRed(s_LinearClamp, uv);
+        float4 r4 = _WaterSimState.GatherGreen(s_LinearClamp, uv);
+        float4 h4 = e4 + r4 * ahead;
+        bool4 w4 = r4 > 2.0;
+        int i = o.y * 4 + o.x;
+        hgt[i] = h4.w;     wall[i] = w4.w;
+        hgt[i + 1] = h4.z; wall[i + 1] = w4.z;
+        hgt[i + 4] = h4.x; wall[i + 4] = w4.x;
+        hgt[i + 5] = h4.y; wall[i + 5] = w4.y;
+    }
+    float2 slope = float2(0.0, 0.0);
+    float wsum = 0.0;
+    [unroll]
+    for (int j = 0; j < 4; j++)
+    {
+        int2 cc = int2(1 + (j & 1), 1 + (j >> 1));
+        int i = cc.y * 4 + cc.x;
+        float w = (((j & 1) != 0) ? f.x : 1.0 - f.x) * (((j >> 1) != 0) ? f.y : 1.0 - f.y);
+        w = wall[i] ? 0.0 : w;
+        float h = hgt[i];
+        float hx1 = wall[i + 1] ? h : hgt[i + 1];
+        float hx0 = wall[i - 1] ? h : hgt[i - 1];
+        float hz1 = wall[i + 4] ? h : hgt[i + 4];
+        float hz0 = wall[i - 4] ? h : hgt[i - 4];
+        slope += w * float2(hx1 - hx0, hz1 - hz0);
+        wsum += w;
+    }
+    slope *= fade * WATER_SIM_SLOPE_GAIN / (max(wsum, 1e-4) * 2.0 * WATER_SIM_DX);
+    return slope * min(1.0, WATER_SIM_SLOPE_MAX / max(length(slope), 1e-6));
+}
+
+float3 WaterMengerNormal(float3 p)
+{
+    float2 e = float2(0.01, -0.01);
+    return normalize(
+        e.xyy * WaterMengerSDF(p + e.xyy) +
+        e.yyx * WaterMengerSDF(p + e.yyx) +
+        e.yxy * WaterMengerSDF(p + e.yxy) +
+        e.xxx * WaterMengerSDF(p + e.xxx));
+}
+
+// Sun visibility of a reflected surface point (p already off the surface): a march toward the
+// sun through the baked distance volume. Out of the Menger's top: lit; out of steps below it:
+// shadow (the roof covers it, as in EstimateBounceSunVis)
+float WaterSunVis(float3 p, float3 sunDir)
+{
+    float t = 0.0;
+    [loop]
+    for (int i = 0; i < WATER_SUN_STEPS; i++)
+    {
+        float3 q = p + sunDir * t;
+        if (q.y > 0.0) return 1.0;
+        float d = SampleSdfVol(q);
+        if (d < 0.05) return 0.0;
+        t += clamp(d * 0.9, 0.5, 16.0);
+    }
+    return 0.0;
+}
+
+// Ambient light at a terrain point as the raymarch takes it (the irradiance volume over its
+// floor of the time-of-day sky), with CSResolve's deep darkening of World 1's halls
+float3 WaterAmbient(float3 p, float3 n, float3 rd, float3 sunDir)
+{
+    float3 e = SampleIrradiance(p + n * IRR_NORMAL_OFFSET - rd * IRR_VIEW_OFFSET, n) * _GIIntensity;
+    e = max(e, EvaluateGISky(float3(0.0, 1.0, 0.0), sunDir) * (IRR_FLOOR * 0.34 / GISkyFill(sunDir) * _GIIntensity));
+    return e * (1.0 - _LookLight.w * smoothstep(LOOK_DEEP_FROM, LOOK_DEEP_FULL, -p.y));
+}
+
+// Light through `path` metres of water: absorbed, plus the water's in-scatter of the ambient `amb`
+float3 WaterBody(float3 c, float path, float3 amb)
+{
+    float3 tr = exp(-WATER_SIGMA * path);
+    return c * tr + WATER_SCATTER * amb * (1.0 - tr);
+}
+
+// The reflection seen at water point pw along r (r.y > 0): the terrain lit as CSResolve lights it
+// (without the contact AO), the ball, or the sky out of the Menger's top; in the cave haze over
+// both legs (odCam: the haze's optical depth from the camera to pw)
+float3 WaterReflection(float3 pw, float3 r, float odCam, float3 sunDir, float3 caveColor)
+{
+    float t = 0.0;
+    bool escaped = false;
+    [loop]
+    for (int i = 0; i < WATER_REFL_STEPS; i++)
+    {
+        float3 p = pw + r * t;
+        if (p.y > 0.0)
+        {
+            escaped = true;
+            break;
+        }
+        float d = WaterMengerSDF(p);
+        if (d < 0.01 + 0.002 * t)
+        {
+            break;
+        }
+        t += d;
+        if (t > WATER_REFL_MAX) break;
+    }
+    t = min(t, WATER_REFL_MAX);
+    // No fade of its own into the haze: the cave haze over both legs (below) is the direct
+    // view's fog at the mirrored point's distance, so the reflection carries on from the wall
+    // above the waterline at every distance. A fade over the reflected leg bent a corridor's
+    // wall reflections into a bright pool; one over the whole path fogged the reflection twice
+    // (a flat bright sheet with a hard edge along the far waterline)
+    float3 c;
+    [branch]
+    if (escaped)
+    {
+        c = EvaluateAtmosphere(r, sunDir, false, false);
+    }
+    else
+    {
+        // a hit: its face. A ray out of steps or range has run along a face (the wall it
+        // grazes, or a corridor's sides far down it): lit as the face it is nearest to, as a hit
+        // there is, so hits and misses shade alike (lit as a wall facing back, the misses read
+        // as dark streaks down the corridor)
+        float3 ph = pw + r * t;
+        float3 n = SnapToMajorAxis(WaterMengerNormal(ph), r);
+        float3 e = WaterAmbient(ph, n, r, sunDir);
+        float ndl = dot(n, sunDir);
+        [branch]
+        if (ndl > 0.0 && sunDir.y > 0.0)
+        {
+            e += EvaluateSunColor(sunDir) * (1.0 + _LookLight.rgb) * (ndl * WaterSunVis(ph + n * 0.75, sunDir));
+        }
+        [branch]
+        if (_DynLightCount != 0u)
+        {
+            e += DynamicIrradiance(ph, n);
+        }
+        c = W1Colour(n) * e;
+    }
+    // the ball (analytic), shaded as the raymarch's ball with the dim cave environment
+    float tBall = (_PlayerState.z > 0.5) ? RaySphereHit(pw, r, _PlayerPosRadius.xyz, _PlayerPosRadius.w) : NO_HIT;
+    [branch]
+    if (tBall < t)
+    {
+        t = tBall;
+        float3 nb = normalize(pw + r * t - _PlayerPosRadius.xyz);
+        float nv = saturate(dot(nb, -r));
+        float3 f0 = lerp(float3(0.04, 0.04, 0.04), BALL_BASE_COLOR, BALL_METALLIC);
+        float3 fEnv = f0 + (1.0 - f0) * pow(1.0 - nv, 5.0);
+        float3 irrB = SampleIrradiance(_PlayerPosRadius.xyz + nb * (_PlayerPosRadius.w + IRR_NORMAL_OFFSET), nb) * _GIIntensity;
+        float rim = (1.0 - nv) * (1.0 - nv);
+        c = BALL_BASE_COLOR * (1.0 - BALL_METALLIC) * irrB + EvaluateGISky(nb, sunDir) * (0.6 * (1.0 - BALL_ROUGHNESS)) * fEnv
+          + float3(1.0, 0.55, 0.15) * (_PlayerState.x * (0.35 + 1.6 * rim));
+    }
+    float od = odCam + t * CaveHazeDensity(pw.y + 0.5 * r.y * t);
+    return lerp(c, caveColor, 1.0 - exp(-min(od, 50.0)));
+}
+
+// The enclosed-air haze colour as CSResolve has it (the abyss tint with the time-of-day sky seen
+// at right angles to the sun): the same for every pixel, so one thread of a group evaluates it
+groupshared float3 gs_WaterCaveColor;
+
+[numthreads(8, 8, 1)]
+void CSWater(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
+{
+    float3 sunDir = normalize(_SunDir.xyz);
+    if (gi == 0)
+    {
+        float3 sideDir = normalize(float3(-sunDir.z, 0.0, sunDir.x) + float3(1e-3, 0.02, 0.0));
+        gs_WaterCaveColor = lerp(_AbyssFogColor.rgb, EvaluateAtmosphere(sideDir, sunDir, false, false), CAVE_HAZE_W1_SKY);
+    }
+    GroupMemoryBarrierWithGroupSync();
+    uint width = (uint)_ScreenSize.x;
+    uint height = (uint)_ScreenSize.y;
+    if (id.x >= width || id.y >= height) return;
+
+    float4 src = _WaterHdrIn.Load(int3(id.xy, 0));
+    float4 albedoData = _WaterAlbedoIn.Load(int3(id.xy, 0));
+    // (sky: no terrain within range - never under the water up close)
+    float tEnd = (albedoData.a > 0.0) ? albedoData.a : 1e9;
+    float3 ro, rd;
+    GetPrimaryRay(id.xy, ro, rd);
+    bool under = ro.y < WATER_Y;
+    float tw = (rd.y < -1e-5) ? (WATER_Y - ro.y) / rd.y : 1e9;
+    // Far floor hits. Past _LodDistance CSRaymarch accepts a hit anywhere in its distance-scaled
+    // shell (up to 0.0025 t over the surface), and a grazing ray that runs out of its steps
+    // ends as a hit wherever it stopped (up to 0.06 t over the surface: TracePrimary's last
+    // test). So from ~140 m on a grazing ray stops over the water plane, and the water ended
+    // there in a straight line: the far dark band. An upward face inside the shell over the
+    // floor is the floor; a stopped ray's is too, where the water plane under it is open (not
+    // a pillar's section). Either hit is taken down onto the floor - over the water only where
+    // the floor is the nearest surface to it. At a wall's or an opening's foot a shell hit or a
+    // stopped ray takes the faceted normal of the floor beside it, and the water plane under a
+    // grazing ray lies far behind the wall it stopped at (in the open beyond): that alone cut
+    // triangles of water into the walls along the waterline
+    float3 nHit = _WaterNormalIn.Load(int3(id.xy, 0)).xyz;
+    [branch]
+    if (tEnd < 1e8 && rd.y < -1e-5 && nHit.y > 0.7)
+    {
+        float hitH = ro.y + rd.y * tEnd - WATER_FLOOR_Y;
+        bool floorHit = hitH < max(_VoxelSize * 0.45, tEnd * 0.0025) * 1.1 + 0.02
+            || (tEnd > _LodDistance && hitH < tEnd * 0.06 && !WaterPillar((ro + rd * tw).xz));
+        [branch]
+        if (floorHit && hitH > WATER_Y - WATER_FLOOR_Y)
+        {
+            floorHit = hitH < WaterMengerSDF(ro + rd * tEnd);
+        }
+        if (floorHit)
+        {
+            tEnd = (WATER_FLOOR_Y - ro.y) / rd.y;
+        }
+    }
+    float3 col = src.rgb;
+    [branch]
+    if (under || tw < min(tEnd, _MaxDistance))
+    {
+        float3 up = float3(0.0, 1.0, 0.0);
+        float3 pw = under ? ro : ro + rd * tw;
+        // the light in the water: the irradiance over the surface, darkened as the halls' is
+        float3 amb = WaterAmbient(float3(pw.x, WATER_Y, pw.z), up, rd, sunDir);
+        [branch]
+        if (under)
+        {
+            // the near-plane point under the water (the lowest camera's bottom rows): the tint
+            // alone, up to the surface or the hit
+            float tUp = (rd.y > 1e-5) ? (WATER_Y - ro.y) / rd.y : 1e9;
+            col = WaterBody(src.rgb, min(min(tEnd, tUp), WATER_PATH_MAX), amb);
+        }
+        else
+        {
+            float3 ro1, rd1, ro2, rd2;
+            GetPrimaryRay(id.xy + uint2(1, 0), ro1, rd1);
+            GetPrimaryRay(id.xy + uint2(0, 1), ro2, rd2);
+            float3 dRx = rd1 - rd;
+            float3 dRy = rd2 - rd;
+            float pixAng = max(length(dRx), 1e-6);
+            // the pixel's footprint on the water (m): its longer axis, stretched at grazing angles
+            float footprint = tw * pixAng / max(-rd.y, 0.05);
+            // the shallow-water waves (CSWaterSim), band-limited as a wave of 4 cells
+            float simW = _WaterParams.w * WaterBand(4.0 * WATER_SIM_DX, footprint);
+            float2 simSlope = float2(0.0, 0.0);
+            [branch]
+            if (simW > 0.0)
+            {
+                simSlope = WaterSimSlope(pw.xz, _WaterGrid.w) * simW;
+            }
+            float3 n = WaterNormal(pw.xz, _WaterParams.y, footprint, tw, -rd.y, simSlope);
+            float fresnel = WATER_F0 + (1.0 - WATER_F0) * pow(1.0 - saturate(dot(-rd, n)), 5.0);
+
+            // The bottom: the hit moved by the ripples' share of the refraction (its image shift
+            // through the local ray derivatives), only onto a pixel under the water as well
+            float3 rr0 = refract(rd, up, WATER_ETA);
+            float3 rr = refract(rd, n, WATER_ETA);
+            float tBottom = min(tEnd, tw + WATER_PATH_MAX);
+            float3 shift = (rr - rr0) * (tBottom - tw);
+            float2 off = float2(dot(shift, dRx), dot(shift, dRy)) / (tBottom * pixAng * pixAng);
+            off *= min(1.0, WATER_SHIFT_MAX / max(length(off), 1e-4));
+            float2 q = float2(id.xy) + 0.5 + off;
+            int2 qi = clamp(int2(q), int2(0, 0), int2((int)width - 1, (int)height - 1));
+            float hitQ = _WaterAlbedoIn.Load(int3(qi, 0)).a;
+            float3 rdq = normalize(rd + dRx * off.x + dRy * off.y);
+            bool okQ = hitQ > 0.0 && rdq.y < -1e-5 && (WATER_Y - ro.y) / rdq.y < hitQ;
+            float3 bottom = okQ ? _WaterHdrIn.SampleLevel(s_LinearClamp, q * _ScreenSize.zw, 0.0).rgb : src.rgb;
+            // tile grooves on the submerged floor only (its upward faces; not the walls' or the
+            // pillars' sides under the water, nor the ball or a crystal: albedo exactly 1)
+            float3 pb = ro + rd * tBottom + shift;
+            [branch]
+            if (tEnd < 1e8 && pb.y < WATER_Y && nHit.y > 0.7 && any(albedoData.rgb != 1.0))
+            {
+                float3 na = SnapToMajorAxis(nHit, rd);
+                float wTiles = tBottom * pixAng / (max(abs(dot(rd, na)), 0.08) * WATER_TILE);
+                bottom *= WaterGrout(pb, na, wTiles);
+            }
+            // absorbed over the refracted path down to it. The image already holds the air's haze
+            // up to the surface: only the light behind it goes through the water (absorbing the
+            // haze as well read the far water darker than the fog), the haze laid back over it
+            float drop = max(WATER_Y - (ro.y + rd.y * tBottom), 0.0);
+            float odCam = tw * CaveHazeDensity(0.5 * (ro.y + WATER_Y));
+            float haze = 1.0 - exp(-min(odCam, 50.0));
+            float3 fog = gs_WaterCaveColor * haze;
+            bottom = WaterBody(max(bottom - fog, 0.0), min(drop / max(-rr0.y, 0.3), WATER_PATH_MAX), amb * (1.0 - haze)) + fog;
+
+            // the reflection, faded out as the eye comes down to the water (src/water.rs). Its
+            // colour takes the haze over the camera's leg as well (WaterReflection): where that
+            // leg alone lets less than 1/256 through, the march could not change the pixel and
+            // is skipped
+            float reflW = fresnel * _WaterParams.z;
+            float3 refl = gs_WaterCaveColor;
+            [branch]
+            if (reflW > 0.001 && haze < 1.0 - 1.0 / 256.0)
+            {
+                float3 r = reflect(rd, n);
+                r = normalize(float3(r.x, max(r.y, 0.02), r.z));
+                refl = WaterReflection(pw, r, odCam, sunDir, gs_WaterCaveColor);
+            }
+            col = lerp(bottom, refl, reflW);
+        }
+    }
+    _WaterOut[id.xy] = float4(lerp(src.rgb, max(col, 0.0), _WaterParams.x), src.a);
 }
 
 // =========================================================================

@@ -695,6 +695,7 @@ mod tests {
             "float4 _LookGlow;",
             "float4 _ShaftSun;",
             "float4 _ShaftTint;",
+            "float4 _WaterParams;",
         ];
         let mut at = 0;
         for f in order {

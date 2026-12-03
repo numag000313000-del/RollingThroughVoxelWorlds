@@ -13,20 +13,20 @@ use crate::input::FrameInput;
 use crate::math::{Mat4, Vec3};
 use crate::sdf::{Field, TerrainType};
 
-const ORBIT_RADIUS: f32 = 5.0;
+pub(crate) const ORBIT_RADIUS: f32 = 5.0;
 /// Extra orbit distance at high speed: log curve 25 -> 1000 m/s gives 5.0 m -> 7.5 m
-const SPEED_EXTRA_RADIUS: f32 = 2.5;
+pub(crate) const SPEED_EXTRA_RADIUS: f32 = 2.5;
 const SPEED_EXTRA_FROM: f32 = 25.0;
 const SPEED_EXTRA_TO: f32 = 1000.0;
 const SPEED_EXTRA_SCALE: f32 = 60.0;
 const RADIUS_SMOOTH_S: f32 = 0.4;
 /// Look-up limit (negative pitch = camera below the pivot, looking up)
-const PITCH_MIN_DEG: f32 = -50.0;
+pub(crate) const PITCH_MIN_DEG: f32 = -50.0;
 const PITCH_MAX_DEG: f32 = 75.0;
 const PITCH_DEFAULT_DEG: f32 = 17.5;
 /// Pivot = ball centre + this height. X / Z are locked to the (render-interpolated) ball:
 /// even 0.02 s of lag would trail 1.2 m behind at 60 m/s.
-const PIVOT_HEIGHT: f32 = 0.35;
+pub(crate) const PIVOT_HEIGHT: f32 = 0.35;
 /// Pivot height filter against the ball's bounce on the voxel stair steps (a few cm, at
 /// ~10-20 Hz on a slope): this time constant (s) for small gaps, tightened as the gap grows
 /// (tau / (1 + (gap / PIVOT_Y_GAP)^2)), so jumps, falls and fast slopes trail by ~0.1 m at most

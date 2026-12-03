@@ -57,16 +57,18 @@ enum Tab {
     Bgm,
     Master,
     Cave,
+    Water,
 }
 
 impl Tab {
-    const ALL: [(Tab, &'static str, &'static str); 6] = [
+    const ALL: [(Tab, &'static str, &'static str); 7] = [
         (Tab::Wind, "Wind", "wind"),
         (Tab::ChargeDash, "Charge & Dash", "charge_dash"),
         (Tab::Sfx, "Rolling & SFX", "sfx"),
         (Tab::Bgm, "BGM Pad & MIDI", "bgm"),
         (Tab::Master, "Master & Reverb", "master"),
         (Tab::Cave, "Cave / Acoustics", "cave"),
+        (Tab::Water, "Water", "water"),
     ];
     fn group(self) -> &'static str {
         Tab::ALL.iter().find(|t| t.0 == self).map(|t| t.2).unwrap_or("")
@@ -98,6 +100,8 @@ struct SoundLab {
     /// Simulated acoustics probe (the game measures these with voxel rays)
     enclosure: f32,
     room_size: f32,
+    /// Simulated wading depth (the game: src/water.rs wading)
+    wet: f32,
     solo: [bool; 5],
     mute: [bool; 5],
 
@@ -135,6 +139,7 @@ impl SoundLab {
             charging_hold: false,
             enclosure: 0.0,
             room_size: 0.5,
+            wet: 0.0,
             solo: [false; 5],
             mute: [false; 5],
             midi_path: String::new(),
@@ -325,6 +330,17 @@ impl SoundLab {
         if ui.button("World switch chime").clicked() {
             self.audio.trigger(AudioEvent::WorldSwitch, self.world as f32);
         }
+        ui.horizontal_wrapped(|ui| {
+            for (name, v) in [("Splash soft", 2.0), ("Splash hard", 14.0)] {
+                if ui.button(name).clicked() {
+                    self.audio.trigger(AudioEvent::WaterEntry, v);
+                }
+            }
+            if ui.button("Water exit").clicked() {
+                self.audio.trigger(AudioEvent::WaterExit, 3.0);
+            }
+        });
+        ui.add(egui::Slider::new(&mut self.wet, 0.0..=1.0).text("Wading depth"));
 
         ui.separator();
         ui.heading("Solo / mute");
@@ -468,6 +484,7 @@ impl eframe::App for SoundLab {
             focused: true,
             enclosure: self.enclosure,
             room_size: self.room_size,
+            wet: self.wet,
         });
         self.audio.set_mix_mute(self.mix_mute_bits());
         ctx.request_repaint();
@@ -522,7 +539,7 @@ mod live_tests {
             eprintln!("no audio device: skipped");
             return;
         }
-        let state = AudioState { speed: 0.0, grounded: true, charge: 0.0, world: 0, tod: 2.0, focused: true, enclosure: 0.0, room_size: 0.5 };
+        let state = AudioState { speed: 0.0, grounded: true, charge: 0.0, world: 0, tod: 2.0, focused: true, enclosure: 0.0, room_size: 0.5, wet: 0.0 };
         audio.set_state(&state);
         audio.set_mix_mute(MIX_ROLL | MIX_WIND | MIX_CHARGE | MIX_SFX); // BGM only
         let before = peak_over(&audio, 2.0);
