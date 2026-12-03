@@ -60,6 +60,13 @@ Texture2D<float4>   _ExposureIn : register(t2);
 Texture2D<float4>   _BloomNarrow1 : register(t3); // Bloom1: 1/2, above-threshold light
 Texture2D<float4>   _BloomNarrow2 : register(t4); // Bloom2: 1/4
 Texture2D<float4>   _BloomWide    : register(t5); // BloomUp3: 1/8 + 1/16 (two levels)
+// ---- Light shafts (exp/cave-lightshafts): CSShaftMask / CSShaftBlur at 1/4 resolution, then CSToneMap ----
+Texture2D<float4>   _ShaftHdrIn    : register(t0); // CSShaftMask: Resolved (linear HDR)
+Texture2D<float4>   _ShaftAlbedoIn : register(t1); // CSShaftMask: a hit distance (<= 0: sky)
+Texture2D<float>    _ShaftSrc      : register(t0); // CSShaftBlur: the previous stage
+RWTexture2D<float>  _ShaftOut      : register(u0); // CSShaftMask / CSShaftBlur
+Texture2D<float>    _ShaftIn       : register(t6); // CSToneMap: the finished shafts (Shaft1)
+Texture2D<float4>   _ShaftDepthIn  : register(t7); // CSToneMap: Albedo (a: hit distance, <= 0 sky)
 
 // ---- CSCAS (full resolution) ----
 Texture2D<float4>   _PreSharpColorIn : register(t0);
@@ -3780,6 +3787,127 @@ float3 OpticalVeil(float3 color, float3 bright, float2 uv, float alpha)
     return color;
 }
 
+// =========================================================================
+// Light shafts (exp/cave-lightshafts, src/shaft.rs): soft 2D curtains of light from the sky
+// seen through a cave mouth or a skylight - a screen-space post effect at 1/4 of the internal
+// resolution per axis, in passes of its own between the bloom and the tone map (the raymarch
+// and the resolve are untouched). src/shaft.rs records them only while its gate is open (the
+// World 3 caves, World 1 underground; never in the open air, never at blue hour), so the open-
+// air frame runs none of it.
+//  - CSShaftMask: the sky texels only (hit distance <= 0: no white wall, ball or Shard lights
+//    it), their exposed luminance capped at a bright sky (the sun disk, a Shard beam over the
+//    sky: no brighter than the sky around), weighted toward the sun and above the horizon,
+//    box-averaged over 4 x 4 (4 Gathers of the hit distance; the colour only where a block
+//    has sky), faded out toward the screen border (an opening leaving the frame fades its
+//    streak out instead of cutting it off)
+//  - CSShaftBlur x 3: 4 bilinear taps each at strides of 1, 4 and 16 x L / 64 - nested, 64
+//    evenly spaced positions with no gaps while L / 64 stays within one texel (no dither, no
+//    stair bands) - exponentially weighted along the vector to the sun's homogeneous screen
+//    point, V = sun.xy - p * sun.w: toward the sun where it is on screen, its projected
+//    direction at 90 deg, away from the antisolar point behind; one formula all the way round
+//    (continuous, no division but the length clamp)
+//  - CSToneMap: added in linear light after the exposure, before PBR Neutral (the exposure
+//    meter never sees it), times the air between the camera and the pixel (the ball and the
+//    walls framing the view get none: the dark frame stays dark)
+// =========================================================================
+static const float SHAFT_SKY_CAP = 3.0;    // exposed luminance of a sky texel at most
+static const float SHAFT_SUN_BASE = 0.35;  // weight of the sky away from the sun (1 toward it)
+static const float SHAFT_SUN_FOCUS = 5.0;  // fall-off away from the sun: exp(k * (cos - 1))
+static const float SHAFT_EDGE = 0.10;      // border fade (share of the screen)
+static const float SHAFT_SPAN = 0.6;       // streak length: this share of V (NDC units)
+static const float SHAFT_MAX_LEN = 0.30;   // longest streak: share of the texture height (1080p: ~61 texels)
+static const float SHAFT_DECAY = 1.5;      // exponential fall-off over the full streak
+static const float SHAFT_AIR_FROM = 3.0;   // m: nearer surfaces get no shaft
+static const float SHAFT_AIR_FULL = 18.0;  // m: the full shaft from here on
+static const float SHAFT_ON_SKY = 0.3;     // share on the sky itself (the opening: the bloom already lights it)
+static const float SHAFT_SOFT_MAX = 0.5;   // soft ceiling of the added exposed luminance: x / (1 + x / max)
+
+[numthreads(8, 8, 1)]
+void CSShaftMask(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h, sw, sh;
+    _ShaftOut.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h) return;
+    _ShaftHdrIn.GetDimensions(sw, sh);
+    float2 ts = 1.0 / float2(sw, sh);
+    float2 base = float2(id.xy * 4);
+    float expo = ExposureNow();
+    float sum = 0.0;
+    [unroll]
+    for (uint k = 0; k < 4; k++)
+    {
+        // a 2 x 2 block, gathered at its shared corner (the clamp sampler repeats the last
+        // row / column where the 1/4 texture overhangs the image)
+        float2 uv = (base + 2.0 * float2(k & 1, k >> 1) + 1.0) * ts;
+        float4 sky = float4(_ShaftAlbedoIn.GatherAlpha(s_LinearClamp, uv) <= 0.0);
+        [branch]
+        if (any(sky > 0.0))
+        {
+            float4 lum = 0.2126 * _ShaftHdrIn.GatherRed(s_LinearClamp, uv)
+                       + 0.7152 * _ShaftHdrIn.GatherGreen(s_LinearClamp, uv)
+                       + 0.0722 * _ShaftHdrIn.GatherBlue(s_LinearClamp, uv);
+            sum += dot(sky, min(max(lum, 0.0) * expo, SHAFT_SKY_CAP));
+        }
+    }
+    float2 uvc = (base + 2.0) * ts;
+    float3 ro, rd;
+    GetPrimaryRayM(uint2(base + 2.0), _InvViewProj, ro, rd);
+    float sunW = SHAFT_SUN_BASE + (1.0 - SHAFT_SUN_BASE) * exp(SHAFT_SUN_FOCUS * (dot(rd, _SunDir.xyz) - 1.0));
+    float2 e = saturate(min(uvc, 1.0 - uvc) / SHAFT_EDGE);
+    e = e * e * (3.0 - 2.0 * e);
+    _ShaftOut[id.xy] = sum * (1.0 / 16.0) * sunW * smoothstep(-0.05, 0.20, rd.y) * e.x * e.y;
+}
+
+// The whole streak at uv, in shaft texels (size: the texture's): SHAFT_SPAN of the vector to
+// the sun's homogeneous screen point, at most SHAFT_MAX_LEN of the height (src/shaft.rs keeps
+// a CPU copy for its tests)
+float2 ShaftStreak(float2 uv, float2 size)
+{
+    float2 ndc = float2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+    float2 v = _ShaftSun.xy - ndc * _ShaftSun.w;
+    float2 px = float2(v.x, -v.y) * (0.5 * SHAFT_SPAN) * size;
+    return px * min(1.0, SHAFT_MAX_LEN * size.y / max(length(px), 1e-4));
+}
+
+// _StepSize 0, 1, 2: strides of 1, 4, 16 x L / 64
+[numthreads(8, 8, 1)]
+void CSShaftBlur(uint3 id : SV_DispatchThreadID)
+{
+    uint w, h;
+    _ShaftOut.GetDimensions(w, h);
+    if (id.x >= w || id.y >= h) return;
+    float2 size = float2(w, h);
+    float2 uv = (float2(id.xy) + 0.5) / size;
+    float stride = float(1u << (2u * (uint)_StepSize)) * (1.0 / 64.0);
+    float2 duv = ShaftStreak(uv, size) * stride / size;
+    float fall = exp(-SHAFT_DECAY * stride);
+    float sum = 0.0, wsum = 0.0, wk = 1.0;
+    [unroll]
+    for (int k = 0; k < 4; k++)
+    {
+        sum += wk * _ShaftSrc.SampleLevel(s_LinearClamp, uv + duv * float(k), 0.0);
+        wsum += wk;
+        wk *= fall;
+    }
+    _ShaftOut[id.xy] = sum / wsum;
+}
+
+// The shafts: an exposed luminance (the mask's units) times the air in front of the pixel, under
+// a soft ceiling (the sun right behind an opening glows without washing the rock out), added in
+// linear light (/ the exposure: after ToDisplay's exposure it is that luminance again)
+float3 AddShafts(float3 color, uint2 px, float2 uv)
+{
+    [branch]
+    if (_ShaftTint.w > 0.0)
+    {
+        float t = _ShaftDepthIn.Load(int3(px, 0)).a;
+        float air = (t <= 0.0) ? SHAFT_ON_SKY : smoothstep(SHAFT_AIR_FROM, SHAFT_AIR_FULL, t);
+        float x = _ShaftTint.w * air * _ShaftIn.SampleLevel(s_LinearClamp, uv, 0.0);
+        color += _ShaftTint.rgb * (x / ((1.0 + x * (1.0 / SHAFT_SOFT_MAX)) * ExposureNow()));
+    }
+    return color;
+}
+
 // Linear HDR + bloom -> exposure, Khronos PBR Neutral, sRGB (the display-referred input of
 // FXAA / CAS, which detect edges on perceptual values)
 [numthreads(8, 8, 1)]
@@ -3793,7 +3921,7 @@ void CSToneMap(uint3 id : SV_DispatchThreadID)
     float3 bloom = _BloomAdd.SampleLevel(s_LinearClamp, uv, 0.0).rgb;
     float3 bright = BloomPrefilter(hdr.rgb, hdr.a);
     float3 color = hdr.rgb + BLOOM_MIX * (bloom * 0.25 - bright);
-    if (!DebugViewActive()) color = OpticalVeil(color, bright, uv, hdr.a);
+    if (!DebugViewActive()) color = AddShafts(OpticalVeil(color, bright, uv, hdr.a), id.xy, uv);
     _BloomOut[id.xy] = float4(ToDisplay(color), min(hdr.a, 1.0)); // a: 1 = rendered (CSCAS), 0 = none
 }
 

@@ -452,6 +452,9 @@ mod tests {
         assert_eq!(p.look_glow, [0.0; 4]);
         assert_eq!(p.abyss_fog_color, before.abyss_fog_color);
         assert_eq!(FrameParams::default().look_tone[3], 0.0, "grade off by default");
+        // the light shafts go off with the look (main.rs passes gate 0: src/shaft.rs tests that
+        // gate 0 leaves both rows 0), and are off by default
+        assert_eq!(FrameParams::default().shaft_tint, [0.0; 4]);
         // the shader takes the zero path for each of them
         for guard in [
             "if (_LookBloom.x > 0.0)",
@@ -690,6 +693,8 @@ mod tests {
             "float4 _MoonDirAmt;",
             "float4 _LookLight;",
             "float4 _LookGlow;",
+            "float4 _ShaftSun;",
+            "float4 _ShaftTint;",
         ];
         let mut at = 0;
         for f in order {

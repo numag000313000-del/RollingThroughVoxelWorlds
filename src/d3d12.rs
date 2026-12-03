@@ -154,9 +154,17 @@ pub struct FrameParams {
     /// rgb direct sunlight tint - 1 (CSResolve), w ambient darkening deep underground (World 1)
     pub look_light: [f32; 4],
     /// Highlight glow (bloom extraction of the near sunlit faces): x share, y start (exposed
-    /// luminance), z 1 / ramp width; w the grade's hue gate on the shade tint (0: every hue).
-    /// The cbuffer ends here: 1056 B (the struct is padded to its 256 B alignment)
+    /// luminance), z 1 / ramp width; w the grade's hue gate on the shade tint (0: every hue)
     pub look_glow: [f32; 4],
+
+    // ---- Light shafts (src/shaft.rs; exp/cave-lightshafts). w of the tint 0 = none ----
+    /// The direction to the sun in clip space (x, y, w; z unused): the homogeneous point the
+    /// streaks of CSShaftBlur run from
+    pub shaft_sun: [f32; 4],
+    /// rgb tint (linear, luminance 1; CSToneMap), w strength x gate (0: the shaft passes are
+    /// not recorded this frame and the tone map skips them). The cbuffer ends here: 1088 B (the
+    /// struct is padded to its 256 B alignment)
+    pub shaft_tint: [f32; 4],
 }
 
 const _: () = assert!(size_of::<FrameParams>() == 1280);
@@ -183,6 +191,8 @@ const _: () = {
     assert!(offset_of!(FrameParams, moon_dir_amt) == 1008);
     assert!(offset_of!(FrameParams, look_light) == 1024);
     assert!(offset_of!(FrameParams, look_glow) == 1040);
+    assert!(offset_of!(FrameParams, shaft_sun) == 1056);
+    assert!(offset_of!(FrameParams, shaft_tint) == 1072);
 };
 
 /// Intermediate textures. Index into `Targets::tex`.
@@ -215,15 +225,19 @@ pub enum Tex {
     /// z smoothed scene log2 luminance, w this frame's scene log2 luminance
     Exposure0,
     Exposure1,
+    /// Light shafts (src/shaft.rs): 1/4 of the internal resolution, one channel, ping-pong
+    /// (mask -> 0, blur 0 -> 1 -> 0 -> 1; the tone map reads 1)
+    Shaft0,
+    Shaft1,
 }
-const TEX_COUNT: usize = 21;
+const TEX_COUNT: usize = 23;
 
 impl Tex {
     /// Size for the given output and internal resolutions
     fn size(self, out: (u32, u32), internal: (u32, u32)) -> (u32, u32) {
         let div = match self {
             Tex::Bloom1 | Tex::BloomUp1 => 2,
-            Tex::Bloom2 | Tex::BloomUp2 => 4,
+            Tex::Bloom2 | Tex::BloomUp2 | Tex::Shaft0 | Tex::Shaft1 => 4,
             Tex::Bloom3 | Tex::BloomUp3 => 8,
             Tex::Bloom4 => 16,
             _ => 1,
@@ -239,6 +253,7 @@ impl Tex {
             Tex::Output => DXGI_FORMAT_R8G8B8A8_UNORM,
             // (fp16 stalled the slow adaptation: a step of ~1 % of the gap is below its precision)
             Tex::Exposure0 | Tex::Exposure1 => DXGI_FORMAT_R32G32B32A32_FLOAT,
+            Tex::Shaft0 | Tex::Shaft1 => DXGI_FORMAT_R16_FLOAT,
             _ => DXGI_FORMAT_R16G16B16A16_FLOAT,
         }
     }
@@ -264,6 +279,8 @@ impl Tex {
         Tex::BloomUp3,
         Tex::Exposure0,
         Tex::Exposure1,
+        Tex::Shaft0,
+        Tex::Shaft1,
     ];
 }
 

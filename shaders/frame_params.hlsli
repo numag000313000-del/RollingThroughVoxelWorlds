@@ -66,6 +66,10 @@ cbuffer FrameParams : register(b0)
     float4 _MoonDirAmt;        // CSResolve sky: xyz unit direction of the full moon, w its strength (0: none)
     float4 _LookLight;         // CSResolve: rgb direct sunlight tint - 1, w ambient darkening deep underground (World 1) 0..1
     float4 _LookGlow;          // CSBloomDown / CSToneMap: x share of a near sunlit highlight given to the glow (0: none), y where it starts (exposed luminance), z 1 / its ramp width; CSToneMap grade: w hue gate of the shade tint 0..1 (0: every hue)
+
+    // ---- Light shafts (exp/cave-lightshafts; src/shaft.rs): _ShaftTint.w 0 = none ----
+    float4 _ShaftSun;          // CSShaftBlur: the direction to the sun in clip space (x, y, w; z unused), the homogeneous point the streaks run from
+    float4 _ShaftTint;         // CSToneMap: rgb tint (linear, luminance 1), w strength x gate (0: the shaft passes did not run this frame)
 };
 
 // Per-pass root constants (4 x 32-bit)

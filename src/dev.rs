@@ -6,7 +6,10 @@
 //!      dynamic light on the ground
 //!  L   dynamic point lights on / off (with F7: the same frame each way)
 //!  G   the dreamy look (src/look.rs) on / off: off is the v1.1.0 image (with F7: the same
-//!      frame each way)
+//!      frame each way); the light shafts go with it
+//!  B   the light shafts (src/shaft.rs) on / off, the rest of the look kept (with F7: the
+//!      same frame each way). The title shows "LS ON / OFF gate g": g the gate recorded this
+//!      frame (0: the shaft passes skipped), and the shaft passes' GPU time as "LS"
 //!  U   drop onto a cave floor below (World 1 Menger halls, World 3 roofed caves)
 //!  T   step the time of day (smooth transition)
 //!  F7  freeze the simulation (camera, ball, time of day) for A/B screenshots
@@ -71,6 +74,8 @@ pub struct Dev {
     pub lights_off: bool,
     /// G: the dreamy look off (the v1.1.0 image)
     pub look_off: bool,
+    /// B: the light shafts off
+    pub shafts_off: bool,
     /// Total floating-origin shift since the world was loaded (title: absolute position)
     origin_offset: Vec3,
     origin_shifts: u32,
@@ -93,6 +98,7 @@ impl Dev {
             paused: false,
             lights_off: false,
             look_off: false,
+            shafts_off: false,
             origin_offset: Vec3::ZERO,
             origin_shifts: 0,
             unpack_ms,
@@ -151,6 +157,9 @@ impl Dev {
         if input.pressed(b'G' as usize) {
             self.look_off = !self.look_off;
         }
+        if input.pressed(b'B' as usize) {
+            self.shafts_off = !self.shafts_off;
+        }
         if input.pressed(VK_F7) {
             self.paused = !self.paused;
         }
@@ -173,11 +182,12 @@ impl Dev {
         probe: &AcousticProbe,
         audio_ok: bool,
         dyn_count: u32,
+        shaft_gate: f32,
     ) {
         let d = &renderer.diag;
         self.stat_frames += 1;
         self.frame_peak = self.frame_peak.max(dt);
-        if d.pass_count == 17 {
+        if d.pass_count == 17 || d.pass_count == 21 {
             self.irr_peak = self.irr_peak.max(d.pass_ms[0]);
         }
         let elapsed = self.stat_time.elapsed().as_secs_f32();
@@ -187,28 +197,31 @@ impl Dev {
         let fps = self.stat_frames as f32 / elapsed;
         let abs = player.body.pos - self.origin_offset;
         // GPU time per pass: irradiance update, raymarch, shadow temporal, shadow filter (2),
-        // resolve, auto exposure, bloom (7), tone map, CAS, copy / present (AE listed last:
-        // the order the tools parse)
+        // resolve, auto exposure, bloom (7), light shafts (mask + blur x3, only with the gate
+        // open: 21 passes instead of 17), tone map, CAS, copy / present (AE listed last: the
+        // order the tools parse)
         let pm = &d.pass_ms[..d.pass_count];
-        let passes = if pm.len() == 17 {
+        let passes = if pm.len() == 17 || pm.len() == 21 {
+            let tm = pm.len() - 3;
             format!(
-                " (IRR {:.2} RM {:.2} TP {:.2} AT {:.2} RS {:.2} BL {:.2} TM {:.2} CAS {:.2} CP {:.2} AE {:.2})",
+                " (IRR {:.2} RM {:.2} TP {:.2} AT {:.2} RS {:.2} BL {:.2} LS {:.3} TM {:.2} CAS {:.2} CP {:.2} AE {:.2})",
                 pm[0],
                 pm[1],
                 pm[2],
                 pm[3] + pm[4],
                 pm[5],
                 pm[7..14].iter().sum::<f32>(),
-                pm[14],
-                pm[15],
-                pm[16],
+                pm[14..tm].iter().sum::<f32>(),
+                pm[tm],
+                pm[tm + 1],
+                pm[tm + 2],
                 pm[6]
             )
         } else {
             String::new()
         };
         let title = format!(
-            "Rolling Through Voxel Worlds [dev] | {:.1} FPS | GPU {:.2} ms{} | peak IRR {:.2} frame {:.1} ms | AE {:+.2} EV (target {:+.2}) scene {:.2} ({:.2}) | {}x{} -> {}x{} | {} | {} | [{}] {} | Speed {:.1} (Max {:.1}) | Energy {:.0}/{:.0} Charge {:.0}/{:.0} | FOV {:.0} | Enc {:.2} Room {:.2} | bake {:.1}+{:.1}+{:.1} ms unpack {:.2} ms | abs {:.0},{:.0} y {:.0} shifts {}{}{}{} | DL {}{}{}",
+            "Rolling Through Voxel Worlds [dev] | {:.1} FPS | GPU {:.2} ms{} | peak IRR {:.2} frame {:.1} ms | AE {:+.2} EV (target {:+.2}) scene {:.2} ({:.2}) | {}x{} -> {}x{} | {} | {} | [{}] {} | Speed {:.1} (Max {:.1}) | Energy {:.0}/{:.0} Charge {:.0}/{:.0} | FOV {:.0} | Enc {:.2} Room {:.2} | bake {:.1}+{:.1}+{:.1} ms unpack {:.2} ms | abs {:.0},{:.0} y {:.0} shifts {}{}{}{} | DL {}{}{} | LS {} gate {:.2}",
             fps,
             d.gpu_ms,
             passes,
@@ -249,6 +262,8 @@ impl Dev {
             dyn_count,
             if self.lights_off { " off" } else { "" },
             if self.look_off { " | LOOK off" } else { "" },
+            if self.shafts_off || self.look_off { "OFF" } else { "ON" },
+            shaft_gate,
         );
         unsafe {
             let _ = SetWindowTextW(hwnd, &HSTRING::from(title));
