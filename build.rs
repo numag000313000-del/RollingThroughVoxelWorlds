@@ -22,6 +22,8 @@ const SHADERS: &[(&str, &str)] = &[
     ("CSBloomUp", "CS_BLOOM_UP"),
     ("CSToneMap", "CS_TONEMAP"),
     ("CSAutoExposure", "CS_AUTO_EXPOSURE"),
+    ("CSShaftMask", "CS_SHAFT_MASK"),
+    ("CSShaftBlur", "CS_SHAFT_BLUR"),
 ];
 const SOURCE: &str = "shaders/fractal_voxel.hlsl";
 const SHADER_PROFILE: &str = "cs_6_0";

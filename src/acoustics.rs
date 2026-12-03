@@ -129,15 +129,16 @@ impl AcousticProbe {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use crate::sdf::{find_safe_spawn, TerrainType};
 
-    fn field(terrain: TerrainType) -> Field {
+    pub(crate) fn field(terrain: TerrainType) -> Field {
         Field { terrain, iterations: 4, voxel_size: 0.25 }
     }
 
-    fn measure(f: &Field, ball: Vec3) -> (f32, f32) {
+    /// Unsmoothed (enclosure, room size) of a freshly primed probe at `ball`
+    pub(crate) fn measure(f: &Field, ball: Vec3) -> (f32, f32) {
         let mut p = AcousticProbe::new();
         p.update(f, ball, 0.016);
         p.raw()
@@ -146,7 +147,7 @@ mod tests {
     /// Ball positions resting on the floor below a coarse grid of free points at the given
     /// heights, keeping those whose zenith ray is blocked (`roofed`) or open (`!roofed`).
     /// (The gyroid SDF is not metric, so the clearance checks are in SDF units.)
-    fn spots(f: &Field, levels: &[f32], roofed: bool) -> Vec<Vec3> {
+    pub(crate) fn spots(f: &Field, levels: &[f32], roofed: bool) -> Vec<Vec3> {
         let mut out = Vec::new();
         for &y in levels {
             for ix in -14..14 {

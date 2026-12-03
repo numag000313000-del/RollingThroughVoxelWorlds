@@ -54,6 +54,22 @@ cbuffer FrameParams : register(b0)
     float4 _DynLightPosRad[8]; // xyz position, w radius R (the light ends there)
     float4 _DynLightColor[8];  // rgb linear colour x intensity (w 0)
     uint   _DynLightCount;     // lights in use (0..8; 0 skips them all)
+    uint3  _DynLightPad;       // explicit padding: the float4 rows below start at 912, as in Rust
+
+    // ---- Dreamy look (exp/dreamy-post; src/look.rs): every field 0 = the v1.1.0 image ----
+    float4 _LookBloom;         // CSToneMap: x narrow-band soft focus weight, y depth-linked wide-band weight (far), z its start (m), w 1 / its distance scale (1/m)
+    float4 _LookHalo;          // rgb soft-focus tint - 1 (halation; luminance-neutral), w CSCAS: sharpening fade over bright neighbourhoods 0..1
+    float4 _LookSplit;         // CSToneMap: Oklab (a, b) added to the shadows (xy) and to the highlights of their own hue (zw)
+    float4 _LookTone;          // CSToneMap: x chroma gain - 1, y shadow deepening 0..1, w grade on (> 0.5); CSCAS: z grain amplitude (display units)
+    float4 _LookSky;           // CSResolve sky: rgb clear-sky tint toward the zenith - 1, w radians per internal pixel (the moon's edge)
+    float4 _LookFog;           // CSResolve: rgb open-air fog colour tint - 1, w unused
+    float4 _MoonDirAmt;        // CSResolve sky: xyz unit direction of the full moon, w its strength (0: none)
+    float4 _LookLight;         // CSResolve: rgb direct sunlight tint - 1, w ambient darkening deep underground (World 1) 0..1
+    float4 _LookGlow;          // CSBloomDown / CSToneMap: x share of a near sunlit highlight given to the glow (0: none), y where it starts (exposed luminance), z 1 / its ramp width; CSToneMap grade: w hue gate of the shade tint 0..1 (0: every hue)
+
+    // ---- Light shafts (exp/cave-lightshafts; src/shaft.rs): _ShaftTint.w 0 = none ----
+    float4 _ShaftSun;          // CSShaftBlur: the direction to the sun in clip space (x, y, w; z unused), the homogeneous point the streaks run from
+    float4 _ShaftTint;         // CSToneMap: rgb tint (linear, luminance 1), w strength x gate (0: the shaft passes did not run this frame)
 };
 
 // Per-pass root constants (4 x 32-bit)

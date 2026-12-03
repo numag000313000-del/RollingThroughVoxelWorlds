@@ -17,6 +17,7 @@ mod gpu_diag;
 mod hud;
 mod input;
 mod irradiance;
+mod look;
 #[cfg(test)]
 mod irradiance_tests;
 #[cfg(test)]
@@ -25,6 +26,7 @@ mod math;
 mod physics;
 mod player;
 mod sdf;
+mod shaft;
 mod sound_params;
 mod synth;
 mod world;
@@ -272,18 +274,22 @@ struct Pipelines {
     bloom_up: ID3D12PipelineState,
     tonemap: ID3D12PipelineState,
     auto_exposure: ID3D12PipelineState,
+    shaft_mask: ID3D12PipelineState,
+    shaft_blur: ID3D12PipelineState,
 }
 
 /// Record the frame. `curr` selects the ping-pong half for this frame.
 ///  irradiance build chunk (only while the next time of day's volume is being built) ->
 ///  raymarch -> shadow temporal -> shadow filter x2 -> resolve (linear HDR) -> bloom down x4 /
-///  up x3 -> tone map -> FXAA / CAS / HUD
+///  up x3 -> light shafts (mask + blur x3, only with `shafts`: src/shaft.rs's gate open) ->
+///  tone map -> FXAA / CAS / HUD
 fn record_passes(
     r: &mut Renderer,
     p: &Pipelines,
     curr: usize,
     irr_work: Option<(irradiance::Chunk, &FrameParams)>,
     irr_display: irradiance::Display,
+    shafts: bool,
 ) {
     let nd = [Tex::NormalDepth0, Tex::NormalDepth1];
     let hist = [Tex::History0, Tex::History1];
@@ -318,7 +324,23 @@ fn record_passes(
     r.dispatch(&p.bloom_up, &[Tex::Bloom4, Tex::Bloom3], &[Tex::BloomUp3], [0; 4]);
     r.dispatch(&p.bloom_up, &[Tex::BloomUp3, Tex::Bloom2], &[Tex::BloomUp2], [0; 4]);
     r.dispatch(&p.bloom_up, &[Tex::BloomUp2, Tex::Bloom1], &[Tex::BloomUp1], [0; 4]);
-    r.dispatch(&p.tonemap, &[Tex::Resolved, Tex::BloomUp1, ae[curr]], &[Tex::Display], [0; 4]);
+    // Light shafts at 1/4 resolution: the sky mask, then the nested blur (strides 1, 4, 16)
+    // ping-ponging into Shaft1. Skipped while the gate is shut (`shafts` and the tone map's
+    // weight come from the same value, so a skipped frame never reads an old Shaft1)
+    if shafts {
+        r.dispatch(&p.shaft_mask, &[Tex::Resolved, Tex::Albedo, ae[curr]], &[Tex::Shaft0], [0; 4]);
+        r.dispatch(&p.shaft_blur, &[Tex::Shaft0], &[Tex::Shaft1], [0; 4]);
+        r.dispatch(&p.shaft_blur, &[Tex::Shaft1], &[Tex::Shaft0], [1, 0, 0, 0]);
+        r.dispatch(&p.shaft_blur, &[Tex::Shaft0], &[Tex::Shaft1], [2, 0, 0, 0]);
+    }
+    // (t3..t5: the narrow and wide bands for the optical veil, its distance weight in the
+    // resolved alpha; t6, t7: the shafts and the hit distance, read only with the gate open)
+    r.dispatch(
+        &p.tonemap,
+        &[Tex::Resolved, Tex::BloomUp1, ae[curr], Tex::Bloom1, Tex::Bloom2, Tex::BloomUp3, Tex::Shaft1, Tex::Albedo],
+        &[Tex::Display],
+        [0; 4],
+    );
     r.dispatch(&p.cas, &[Tex::Display], &[Tex::Output], [0; 4]);
 }
 /// HUD layout (Unity: counter top-right at (-36, -28) of a 1920x1080 reference canvas,
@@ -418,6 +440,8 @@ fn run() -> Result<()> {
             bloom_up: pipe(dxil::CS_BLOOM_UP)?,
             tonemap: pipe(dxil::CS_TONEMAP)?,
             auto_exposure: pipe(dxil::CS_AUTO_EXPOSURE)?,
+            shaft_mask: pipe(dxil::CS_SHAFT_MASK)?,
+            shaft_blur: pipe(dxil::CS_SHAFT_BLUR)?,
         }
     };
     drop(code);
@@ -427,6 +451,8 @@ fn run() -> Result<()> {
     let mut last_impact_sfx = -1.0f32;
     // Enclosure / room size around the ball for the reverb (a few voxel rays per frame)
     let mut probe = AcousticProbe::new();
+    // Light-shaft gate of the place the ball is in (World 3 caves, World 1 underground)
+    let mut shafts = shaft::Shafts::new();
     let mut window_mode = WindowMode::default();
 
     let mut ws = WorldState::load(0, VOXEL_SIZE);
@@ -518,7 +544,7 @@ fn run() -> Result<()> {
         if frame_input.pressed(b'V' as usize) {
             vsync = !vsync;
         }
-        // Development builds: N / J / L / U / T / F7 / F8 (src/dev.rs)
+        // Development builds: N / J / L / G / U / T / F7 / F8 (src/dev.rs)
         #[cfg(dev_tools)]
         {
             if dev.keys(&frame_input, &mut ws, &mut player, &mut camera, &mut probe) {
@@ -652,6 +678,27 @@ fn run() -> Result<()> {
             ae_reference_ev(ws.index, params.sun_dir[1]),
             AE_DAY_SCENE[ws.index.min(2)],
         ];
+        // Dreamy look of this world and time of day (post, sky and fog colour; development
+        // builds: G turns it off - the v1.1.0 image)
+        #[cfg(dev_tools)]
+        let look_on = !dev.look_off;
+        #[cfg(not(dev_tools))]
+        let look_on = true;
+        look::fill(&mut params, ws.index, ws.tod_progress(), camera.fov_deg, renderer.internal_h, look_on);
+        // Light shafts (src/shaft.rs): this place's gate (snapped after a warp / respawn / world
+        // switch, held by F7), the time of day and the sun's clip vector; off with the look
+        // (development builds: also B). shaft_tint.w > 0 records the shaft passes
+        if reset_history {
+            shafts.reset();
+        }
+        let shaft_gate = shafts.update(ws.index, player.body.pos.y, probe.enclosure, sim_dt);
+        #[cfg(dev_tools)]
+        let shafts_on = look_on && !dev.shafts_off;
+        #[cfg(not(dev_tools))]
+        let shafts_on = look_on;
+        let shaft_shown = shaft::fill(&mut params, ws.index, ws.tod_progress(), if shafts_on { shaft_gate } else { 0.0 }, &view_proj);
+        #[cfg(not(dev_tools))]
+        let _ = shaft_shown; // (the development title shows it)
         // Dynamic point lights near the camera: the uncollected Shards and the charging ball
         // (none away from them)
         dynlights::fill(&mut params, camera.pos, &view_proj, &ws.shards, time, ball_pos, player.charge_ratio());
@@ -668,7 +715,14 @@ fn run() -> Result<()> {
         let hud_text = build_hud(&ws, &player, renderer.out_w, renderer.out_h, audio.is_muted());
 
         renderer.begin_frame(&params, hud_text.words())?;
-        record_passes(&mut renderer, &pipes, (frame_index & 1) as usize, irr_chunk.zip(irr_params.as_ref()), irr_display);
+        record_passes(
+            &mut renderer,
+            &pipes,
+            (frame_index & 1) as usize,
+            irr_chunk.zip(irr_params.as_ref()),
+            irr_display,
+            params.shaft_tint[3] > 0.0,
+        );
         renderer.end_frame(vsync)?;
 
         #[cfg(debug_assertions)]
@@ -681,7 +735,7 @@ fn run() -> Result<()> {
 
         // development builds: statistics and the diagnostic title
         #[cfg(dev_tools)]
-        dev.frame_done(hwnd, dt, &renderer, &ws, &player, &camera, &probe, audio.device_ok, params.dyn_light_count);
+        dev.frame_done(hwnd, dt, &renderer, &ws, &player, &camera, &probe, audio.device_ok, params.dyn_light_count, shaft_shown);
     }
 
     #[cfg(debug_assertions)]
