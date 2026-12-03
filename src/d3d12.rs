@@ -149,11 +149,17 @@ pub struct FrameParams {
     pub look_sky: [f32; 4],
     /// rgb open-air fog colour tint - 1, w unused
     pub look_fog: [f32; 4],
-    /// xyz unit direction of the full moon, w its strength (0: none). The struct ends here: 1024 B
+    /// xyz unit direction of the full moon, w its strength (0: none)
     pub moon_dir_amt: [f32; 4],
+    /// rgb direct sunlight tint - 1 (CSResolve), w ambient darkening deep underground (World 1)
+    pub look_light: [f32; 4],
+    /// Highlight glow (bloom extraction of the near sunlit faces): x share, y start (exposed
+    /// luminance), z 1 / ramp width; w the grade's hue gate on the shade tint (0: every hue).
+    /// The cbuffer ends here: 1056 B (the struct is padded to its 256 B alignment)
+    pub look_glow: [f32; 4],
 }
 
-const _: () = assert!(size_of::<FrameParams>() == 1024);
+const _: () = assert!(size_of::<FrameParams>() == 1280);
 // The HLSL cbuffer packing (frame_params.hlsli, checked against the dxc reflection dump): the
 // scalar rows and the float4 / array members after them sit at these offsets
 const _: () = {
@@ -175,6 +181,8 @@ const _: () = {
     assert!(offset_of!(FrameParams, look_sky) == 976);
     assert!(offset_of!(FrameParams, look_fog) == 992);
     assert!(offset_of!(FrameParams, moon_dir_amt) == 1008);
+    assert!(offset_of!(FrameParams, look_light) == 1024);
+    assert!(offset_of!(FrameParams, look_glow) == 1040);
 };
 
 /// Intermediate textures. Index into `Targets::tex`.

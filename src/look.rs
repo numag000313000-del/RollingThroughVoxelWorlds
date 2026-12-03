@@ -1,10 +1,11 @@
 //! Dreamy look (exp/dreamy-post): per world and time of day, the optical veil of the tone map
 //! (narrow-band soft focus with its halation tint, a depth-linked wide band), the grade (Oklab
-//! split tone, chroma, deepened darks), the film grain, the CAS fade over bright areas, the
-//! tints of the clear sky and of the fog, and the full moon of the blue hour. Post-processing,
-//! sky and fog colour only: nothing here reaches CSRaymarch, the lighting or the irradiance
-//! volume. Every `FrameParams` field this fills is 0 for the v1.1.0 image (development builds:
-//! G turns it all off, the same frame each way under F7).
+//! split tone, chroma, deepened darks), the highlight glow fed to the bloom, the film grain, the
+//! CAS fade over bright areas, the tints of the clear sky and of the fog, the full moon of the
+//! blue hour, and in CSResolve's final mix a direct-sunlight tint and World 1's darker halls.
+//! Post-processing, that mix, sky and fog colour only: nothing here reaches CSRaymarch, the
+//! shadow / light passes or the irradiance volume. Every `FrameParams` field this fills is 0 for
+//! the v1.1.0 image (development builds: G turns it all off, the same frame each way under F7).
 
 use crate::d3d12::FrameParams;
 use crate::math::Vec3;
@@ -19,8 +20,11 @@ pub struct Look {
     pub wide: f32,
     /// Soft-focus tint: the halation (made luminance-neutral when it is uploaded)
     pub halo: [f32; 3],
-    /// Oklab (a, b) added to the shadows
+    /// Oklab (a, b) added to the shadows ...
     pub shadow: [f32; 2],
+    /// ... sparing the colours that already lean its way (0 = every hue, 1 = gated: the blue
+    /// sky keeps its colour while the warm shade cools)
+    pub shade_gate: f32,
     /// Oklab (a, b) added to the highlights that lean toward this hue
     pub high: [f32; 2],
     /// Chroma gain - 1 over the mid tones
@@ -35,6 +39,15 @@ pub struct Look {
     pub abyss: [f32; 3],
     /// Full-moon strength
     pub moon: f32,
+    /// Highlight glow: share of a near sunlit face's light given to the bloom (0 = none) ...
+    pub glow: f32,
+    /// ... ramping in between these exposed luminances (above the shade and the mid tones of
+    /// the world at that time, at the sunlit faces)
+    pub glow_lum: [f32; 2],
+    /// Direct sunlight tint (CSResolve; the lighting itself is not touched)
+    pub sun: [f32; 3],
+    /// Darkening of the ambient light deep underground (0..1; World 1's halls)
+    pub deep: f32,
 }
 
 const ONE: [f32; 3] = [1.0, 1.0, 1.0];
@@ -45,6 +58,7 @@ pub const NEUTRAL: Look = Look {
     wide: 0.0,
     halo: ONE,
     shadow: [0.0, 0.0],
+    shade_gate: 0.0,
     high: [0.0, 0.0],
     chroma: 0.0,
     deepen: 0.0,
@@ -52,6 +66,10 @@ pub const NEUTRAL: Look = Look {
     fog: ONE,
     abyss: ONE,
     moon: 0.0,
+    glow: 0.0,
+    glow_lum: [1.0, 2.0],
+    sun: ONE,
+    deep: 0.0,
 };
 
 /// Depth-linked wide band: starts this far from the camera (the ball and its surroundings stay
@@ -70,11 +88,15 @@ const MOON_ELEVATION_DEG: f32 = 18.0;
 
 /// World 1, Menger Cathedral (reference 1: white plaster under a deep cobalt sky, the arches
 /// dissolving into a bright haze; reference 2: the halls below in a still teal / deep-sea blue).
-/// Midday: a neutral-to-cool soft focus (a warm halation would brown the white edges), the zenith
-/// deepened, the aerial perspective milky cyan, the haze below teal.
+/// Midday: a neutral-to-cool soft focus (a warm halation would brown the white edges), the
+/// sunlit plaster glowing softly into the windows and the sky (its shade, ~0.40 exposed, stays
+/// out), the zenith deepened, the aerial perspective milky cyan. Underground, the halls one step
+/// darker and stiller than the surface's light would make them: the ambient light sinks with
+/// depth, the haze a darker teal.
+const W1_DEEP: f32 = 0.42;
 const W1: [Look; 5] = [
     Look {
-        soft: 0.16,
+        soft: 0.12,
         wide: 0.16,
         halo: [0.97, 1.0, 1.04],
         shadow: [-0.011, -0.006],
@@ -82,11 +104,14 @@ const W1: [Look; 5] = [
         deepen: 0.12,
         zenith: [0.74, 0.86, 1.0],
         fog: [0.95, 1.01, 1.05],
-        abyss: [0.62, 1.10, 0.90],
+        abyss: [0.50, 0.94, 0.76],
+        glow: 0.28,
+        glow_lum: [0.48, 0.68],
+        deep: W1_DEEP,
         ..NEUTRAL
     },
     Look {
-        soft: 0.16,
+        soft: 0.12,
         wide: 0.16,
         halo: [0.97, 1.0, 1.04],
         shadow: [-0.011, -0.006],
@@ -94,7 +119,10 @@ const W1: [Look; 5] = [
         deepen: 0.12,
         zenith: [0.70, 0.84, 1.0],
         fog: [0.95, 1.01, 1.05],
-        abyss: [0.62, 1.10, 0.90],
+        abyss: [0.50, 0.94, 0.76],
+        glow: 0.28,
+        glow_lum: [0.48, 0.68],
+        deep: W1_DEEP,
         ..NEUTRAL
     },
     Look {
@@ -105,7 +133,10 @@ const W1: [Look; 5] = [
         high: [0.006, 0.016],
         chroma: 0.05,
         zenith: [0.90, 0.94, 1.02],
-        abyss: [0.66, 1.02, 0.94],
+        abyss: [0.54, 0.88, 0.80],
+        glow: 0.30,
+        glow_lum: [0.45, 0.65],
+        deep: W1_DEEP,
         ..NEUTRAL
     },
     Look {
@@ -116,7 +147,10 @@ const W1: [Look; 5] = [
         high: [0.010, 0.024],
         chroma: 0.05,
         fog: [1.0, 0.96, 1.06],
-        abyss: [0.70, 1.0, 1.0],
+        abyss: [0.58, 0.86, 0.86],
+        glow: 0.26,
+        glow_lum: [0.42, 0.62],
+        deep: W1_DEEP,
         ..NEUTRAL
     },
     Look {
@@ -127,17 +161,24 @@ const W1: [Look; 5] = [
         chroma: 0.04,
         deepen: 0.06,
         zenith: [0.72, 0.90, 1.30],
-        abyss: [0.72, 1.0, 1.04],
+        abyss: [0.60, 0.86, 0.90],
         moon: 1.0,
+        glow: 0.14,
+        glow_lum: [0.40, 0.60],
+        deep: W1_DEEP,
         ..NEUTRAL
     },
 ];
 
 /// World 2, Sandstone Arch Canyon. Morning / noon (reference 3): a clear vivid sky, warm bright
-/// sandstone with a peach glow kept in the shade. Late afternoon (4): the low sun sets the rock
-/// towers vermilion against a cold blue sky and shade. Golden hour (5): gold on the lit side
-/// against a lavender / blue-violet haze in the far canyon and the shade. Blue hour (6): a
-/// royal-blue sky with the full moon, the rock sinking into blue-violet with its detail kept.
+/// sandstone with a peach glow kept in the shade, the sun-facing rock glowing softly. Late
+/// afternoon: the low sun sets the rock vermilion against a cold, clear blue sky leaning a
+/// little toward teal (never green). Golden hour: gold on the lit side against a lavender /
+/// blue-violet haze in the far canyon and the shade. Blue hour: still and quiet - the last
+/// direct light on the rock weaker and far less orange, a deep navy to royal
+/// blue sky with the full moon, the shade a dark slate blue-violet that keeps its form. (The rock
+/// is a saturated orange: its luminance is low for how bright it looks, so its glow starts
+/// lower than World 1's.)
 const W2: [Look; 5] = [
     Look {
         soft: 0.12,
@@ -147,6 +188,8 @@ const W2: [Look; 5] = [
         high: [0.004, 0.010],
         chroma: 0.06,
         zenith: [0.90, 0.95, 1.03],
+        glow: 0.30,
+        glow_lum: [0.24, 0.36],
         ..NEUTRAL
     },
     Look {
@@ -157,6 +200,8 @@ const W2: [Look; 5] = [
         high: [0.004, 0.010],
         chroma: 0.06,
         zenith: [0.90, 0.95, 1.03],
+        glow: 0.30,
+        glow_lum: [0.24, 0.36],
         ..NEUTRAL
     },
     Look {
@@ -164,10 +209,13 @@ const W2: [Look; 5] = [
         wide: 0.13,
         halo: [1.16, 0.96, 0.78],
         shadow: [-0.006, -0.026],
-        high: [0.030, 0.004],
+        high: [0.042, -0.004],
         chroma: 0.10,
-        zenith: [0.78, 0.90, 1.12],
-        fog: [0.94, 0.98, 1.06],
+        zenith: [0.70, 0.98, 1.04],
+        fog: [0.92, 1.0, 1.04],
+        glow: 0.30,
+        glow_lum: [0.18, 0.30],
+        sun: [1.10, 0.85, 0.78],
         ..NEUTRAL
     },
     Look {
@@ -179,17 +227,21 @@ const W2: [Look; 5] = [
         chroma: 0.08,
         fog: [1.04, 0.94, 1.12],
         abyss: [1.0, 0.94, 1.10],
+        glow: 0.24,
+        glow_lum: [0.16, 0.28],
         ..NEUTRAL
     },
     Look {
         soft: 0.16,
         wide: 0.14,
         halo: [0.98, 0.99, 1.04],
-        shadow: [0.006, -0.036],
-        chroma: 0.04,
-        deepen: 0.08,
-        zenith: [0.70, 0.90, 1.35],
-        moon: 1.0,
+        shadow: [-0.016, -0.048],
+        shade_gate: 1.0,
+        chroma: -0.04,
+        deepen: 0.06,
+        zenith: [0.60, 0.84, 0.95],
+        moon: 1.15,
+        sun: [0.60, 0.64, 0.78],
         ..NEUTRAL
     },
 ];
@@ -278,6 +330,7 @@ impl Look {
             wide: mix(a.wide, b.wide, t),
             halo: mix3(a.halo, b.halo, t),
             shadow: mix2(a.shadow, b.shadow, t),
+            shade_gate: mix(a.shade_gate, b.shade_gate, t),
             high: mix2(a.high, b.high, t),
             chroma: mix(a.chroma, b.chroma, t),
             deepen: mix(a.deepen, b.deepen, t),
@@ -285,6 +338,10 @@ impl Look {
             fog: mix3(a.fog, b.fog, t),
             abyss: mix3(a.abyss, b.abyss, t),
             moon: mix(a.moon, b.moon, t),
+            glow: mix(a.glow, b.glow, t),
+            glow_lum: mix2(a.glow_lum, b.glow_lum, t),
+            sun: mix3(a.sun, b.sun, t),
+            deep: mix(a.deep, b.deep, t),
         }
     }
 
@@ -338,6 +395,9 @@ pub fn fill(params: &mut FrameParams, world: usize, tod: f32, fov_deg: f32, inte
     }
     let sun = Vec3::new(params.sun_dir[0], params.sun_dir[1], params.sun_dir[2]);
     params.moon_dir_amt = if l.moon > 0.0 { moon_dir(sun).to4(l.moon) } else { [0.0; 4] };
+    params.look_light = delta(l.sun, l.deep);
+    let ramp = (l.glow_lum[1] - l.glow_lum[0]).max(1e-3);
+    params.look_glow = [l.glow, l.glow_lum[0], if l.glow > 0.0 { 1.0 / ramp } else { 0.0 }, l.shade_gate];
 }
 
 #[cfg(test)]
@@ -388,6 +448,8 @@ mod tests {
         assert_eq!(p.look_sky, [0.0; 4]);
         assert_eq!(p.look_fog, [0.0; 4]);
         assert_eq!(p.moon_dir_amt, [0.0; 4]);
+        assert_eq!(p.look_light, [0.0; 4]);
+        assert_eq!(p.look_glow, [0.0; 4]);
         assert_eq!(p.abyss_fog_color, before.abyss_fog_color);
         assert_eq!(FrameParams::default().look_tone[3], 0.0, "grade off by default");
         // the shader takes the zero path for each of them
@@ -396,8 +458,13 @@ mod tests {
             "if (_LookBloom.y > 0.0)",
             "if (_LookTone.w > 0.5 && !DebugViewActive()) c = GradeOklab(c);",
             "if (_LookTone.z > 0.0)",
-            "skyColor += MoonRadiance(rd);",
-            "return MOON_TINT * (MOON_LUMINANCE * _MoonDirAmt.w * lerp(aureole, limb, disk));",
+            "skyColor = MoonOverSky(skyColor, rd);",
+            "return sky * (1.0 - MOON_COVER * disk * saturate(amt)) + (MOON_LUMINANCE * amt) * lerp(glow, MOON_TINT * limb, disk);",
+            "wS *= 1.0 - _LookGlow.w * smoothstep(-0.02, 0.03, dot(lab.yz, shDir));",
+            "float glow = (DebugViewActive() ? 0.0 : _LookGlow.x) * (t * t * (3.0 - 2.0 * t)) * saturate(2.0 - a);",
+            "return c * max(share, glow);",
+            "float3 directLight = directAO.rgb * _ShadowIn.Load(int3(id.xy, 0)).x * (1.0 + _LookLight.rgb);",
+            "ambient *= 1.0 - _LookLight.w * smoothstep(LOOK_DEEP_FROM, LOOK_DEEP_FULL, -hitPos.y)",
             "skyColor *= lerp(float3(1.0, 1.0, 1.0), 1.0 + _LookSky.rgb, smoothstep(0.02, 0.40, rd.y));",
             "openColor *= 1.0 + _LookFog.rgb;",
             "weight *= 1.0 - _LookHalo.w * smoothstep(CAS_FADE_LO, CAS_FADE_HI, FxaaLuma(maxRGB));",
@@ -548,24 +615,82 @@ mod tests {
         assert!(m.x * sun.x + m.z * sun.z < 0.0, "opposite azimuth");
         let mut p = sample_params();
         fill(&mut p, 1, 4.0, 60.0, 810, true);
-        assert_eq!(p.moon_dir_amt[3], 1.0);
+        assert_eq!(p.moon_dir_amt[3], W2[4].moon);
         let px = p.look_sky[3];
         assert!((px - 2.0 * 30f32.to_radians().tan() / 810.0).abs() < 1e-7);
         // the disk spans many pixels, the edge 1.5 .. 2
         let edge = shader_f32("MOON_EDGE_PX");
         assert!((1.5..=2.0).contains(&edge));
         assert!(2.0 * shader_f32("MOON_RADIUS") / px > 15.0);
-        let lum = shader_f32("MOON_LUMINANCE");
-        assert!((2.0..=4.0).contains(&lum));
+        // the disk centre stays just under the tone map's shoulder at the blue hour's exposure
+        // (1 x the AE correction there, -0.3 .. 0 EV): at 3 it was compressed to a flat white
+        for (w, row) in TABLE.iter().enumerate() {
+            let exposed = shader_f32("MOON_LUMINANCE") * row[4].moon * 2f32.powf(-0.3);
+            assert!((1.0..=1.8).contains(&exposed), "world {w}: {exposed}");
+        }
+        assert!(shader_f32("MOON_LIMB") >= 0.3, "a visible limb");
+        assert!(shader_f32("MOON_RING_WIDTH") < shader_f32("MOON_HALO_WIDTH"), "a narrow ring and a wide halo");
         fill(&mut p, 1, 3.0, 60.0, 810, true);
         assert_eq!(p.moon_dir_amt, [0.0; 4]);
+    }
+
+    /// CPU mirror of BloomPrefilter: the share of a pixel (exposed luminance br, resolved alpha
+    /// a: 1 near, 2 on the sky) that feeds the bloom
+    fn bloom_share(br: f32, a: f32, l: &Look) -> f32 {
+        let (thr, knee) = (shader_f32("BLOOM_THRESHOLD"), shader_f32("BLOOM_KNEE"));
+        let soft = (br - thr + knee).clamp(0.0, 2.0 * knee);
+        let share = (soft * soft / (4.0 * knee + 1e-4)).max(br - thr) / br.max(1e-4);
+        let ramp = (l.glow_lum[1] - l.glow_lum[0]).max(1e-3);
+        let glow = l.glow * smoothstep(0.0, 1.0, (br - l.glow_lum[0]) / ramp) * (2.0 - a).clamp(0.0, 1.0);
+        share.max(glow)
+    }
+
+    /// Highlight glow: the sky and the sun bloom exactly as before (alpha 2), the shade and the
+    /// mid tones below each look's start stay out (sharp), the sunlit faces above it glow by a
+    /// bounded share. World 1's start sits above its noon shade (measured ~0.39 .. 0.42 exposed);
+    /// World 2's blue hour has none (it lit the fogged far canyon instead of the rock).
+    #[test]
+    fn highlight_glow_spares_the_sky_and_the_shade() {
+        assert!(SRC.contains("float3 bright = BloomPrefilter(hdr.rgb, hdr.a);"));
+        assert!(SRC.contains("float3 c = BloomPrefilter(c4.rgb, c4.a);"));
+        for (w, p, l) in all_looks() {
+            for br in [0.05f32, 0.3, 0.7, 1.0, 1.5, 3.0, 20.0] {
+                assert_eq!(bloom_share(br, 2.0, l), bloom_share(br, 2.0, &NEUTRAL), "world {w} phase {p}: sky at {br}");
+                assert!(bloom_share(br, 1.0, l) >= bloom_share(br, 1.0, &NEUTRAL));
+            }
+            if l.glow == 0.0 {
+                continue;
+            }
+            assert!(l.glow <= 0.35 && l.glow_lum[0] < l.glow_lum[1], "world {w} phase {p}");
+            assert_eq!(bloom_share(l.glow_lum[0], 1.0, l), 0.0, "world {w} phase {p}: shade stays out");
+            assert!((bloom_share(l.glow_lum[1], 1.0, l) - l.glow).abs() < 1e-6, "world {w} phase {p}: full at the top");
+        }
+        for (p, l) in W1.iter().enumerate().take(4) {
+            assert!(l.glow_lum[0] >= 0.42, "World 1 phase {p}: start {} in the noon shade", l.glow_lum[0]);
+        }
+        assert_eq!(W2[4].glow, 0.0);
+        let mut p = sample_params();
+        fill(&mut p, 0, 1.0, 60.0, 810, true);
+        assert_eq!(p.look_glow[..3], [W1[1].glow, W1[1].glow_lum[0], 1.0 / (W1[1].glow_lum[1] - W1[1].glow_lum[0])]);
     }
 
     /// FrameParams and the cbuffer agree on the new rows (the Rust offsets are asserted at
     /// compile time in d3d12.rs; here: the HLSL order and the explicit padding)
     #[test]
     fn cbuffer_rows_in_order() {
-        let order = ["uint   _DynLightCount;", "uint3  _DynLightPad;", "float4 _LookBloom;", "float4 _LookHalo;", "float4 _LookSplit;", "float4 _LookTone;", "float4 _LookSky;", "float4 _LookFog;", "float4 _MoonDirAmt;"];
+        let order = [
+            "uint   _DynLightCount;",
+            "uint3  _DynLightPad;",
+            "float4 _LookBloom;",
+            "float4 _LookHalo;",
+            "float4 _LookSplit;",
+            "float4 _LookTone;",
+            "float4 _LookSky;",
+            "float4 _LookFog;",
+            "float4 _MoonDirAmt;",
+            "float4 _LookLight;",
+            "float4 _LookGlow;",
+        ];
         let mut at = 0;
         for f in order {
             let i = PARAMS_HLSL[at..].find(f).unwrap_or_else(|| panic!("{f} after the previous row"));

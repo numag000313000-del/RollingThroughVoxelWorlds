@@ -64,6 +64,8 @@ cbuffer FrameParams : register(b0)
     float4 _LookSky;           // CSResolve sky: rgb clear-sky tint toward the zenith - 1, w radians per internal pixel (the moon's edge)
     float4 _LookFog;           // CSResolve: rgb open-air fog colour tint - 1, w unused
     float4 _MoonDirAmt;        // CSResolve sky: xyz unit direction of the full moon, w its strength (0: none)
+    float4 _LookLight;         // CSResolve: rgb direct sunlight tint - 1, w ambient darkening deep underground (World 1) 0..1
+    float4 _LookGlow;          // CSBloomDown / CSToneMap: x share of a near sunlit highlight given to the glow (0: none), y where it starts (exposed luminance), z 1 / its ramp width; CSToneMap grade: w hue gate of the shade tint 0..1 (0: every hue)
 };
 
 // Per-pass root constants (4 x 32-bit)

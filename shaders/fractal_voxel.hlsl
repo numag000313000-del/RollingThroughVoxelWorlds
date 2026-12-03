@@ -669,30 +669,44 @@ float3 ApplySkyPolarizer(float3 sky, float3 rd, float3 sunDir)
 }
 
 // ---- Full moon (exp/dreamy-post; BLUE HOUR, direction and strength from src/look.rs) ----
-// An analytic disk in the displayed sky only (behind the clouds, never in the lighting). Its
-// edge is anti-aliased over MOON_EDGE_PX internal pixels of angle (the chord |rd - moon| is
-// the angle to well under a pixel at this size), so a slow camera turn moves it smoothly
-// instead of flipping whole pixels; it is bright enough (HDR) for the soft-focus band of the
-// tone map to give it a round halo, plus a faint aureole of its own. Branch-free and a few
-// instructions (0 with strength 0): a branch or noise here, before the cloud march, cost the
-// whole resolve ~0.1 ms in a sky view even when not taken.
+// An analytic disk in the displayed sky only (behind the clouds, never in the lighting): an
+// ivory disk darkened toward its limb under two aureoles of forward scattering in the air - a
+// narrow ring just outside the rim (exponential) and a wide, faint halo (inverse square) that
+// turns from the disk's warm white next to it to a cool white out in the sky - so the moon sits
+// in the twilight instead of on it. The disk stays just under the tone map's shoulder at the
+// blue hour's exposure, so its tint and limb show (at twice this it came out a flat white), and
+// covers most of the twilight behind it (added in full, the violet sky turned the ivory a cold
+// lavender white). Its edge is anti-aliased over MOON_EDGE_PX internal pixels of angle (the
+// chord |rd - moon| is the angle to well under a pixel at this size), so a slow camera turn
+// moves it smoothly instead of flipping whole pixels. Branch-free and a few instructions (none
+// with strength 0: the sky passes unchanged): a branch or noise here, before the cloud march,
+// cost the whole resolve ~0.1 ms in a sky view even when not taken.
 static const float  MOON_RADIUS = 0.0155;          // rad (0.89 deg; an artistic, telephoto-like size)
 static const float  MOON_EDGE_PX = 1.75;           // anti-aliased edge width (internal pixels)
-static const float  MOON_LUMINANCE = 3.0;          // linear HDR at full strength
-static const float3 MOON_TINT = float3(1.0, 0.96, 0.88);
-static const float  MOON_LIMB = 0.18;              // darker toward the rim
-static const float  MOON_AUREOLE = 0.035;          // share of the disk's radiance just outside it ...
-static const float  MOON_AUREOLE_FALLOFF = 0.045;  // ... falling off over this angle (rad)
-float3 MoonRadiance(float3 rd)
+static const float  MOON_LUMINANCE = 1.3;          // linear HDR of the disk centre at full strength
+static const float3 MOON_TINT = float3(1.0, 0.92, 0.78); // ivory
+static const float  MOON_COVER = 0.8;              // share of the sky behind the disk it hides
+static const float  MOON_LIMB = 0.6;               // limb darkening: 1 - this at the rim (the tone map's shoulder flattens it: 0.45 showed ~2 %)
+static const float  MOON_RING = 0.14;              // narrow aureole: share of the centre's radiance at the rim ...
+static const float  MOON_RING_WIDTH = 0.007;       // ... falling off over this angle (rad)
+static const float  MOON_HALO = 0.045;             // wide halo: share at the rim ...
+static const float  MOON_HALO_WIDTH = 0.07;        // ... half of that this far out (rad)
+static const float3 MOON_HALO_COOL = float3(0.80, 0.90, 1.0); // the halo's tint out in the sky (next to the disk: MOON_TINT)
+float3 MoonOverSky(float3 sky, float3 rd)
 {
     float chord = length(rd - _MoonDirAmt.xyz);
     float edge = max(MOON_EDGE_PX * _LookSky.w, 1e-5); // (finite with the look off: x 0 below)
     float disk = 1.0 - smoothstep(MOON_RADIUS - 0.5 * edge, MOON_RADIUS + 0.5 * edge, chord);
     // limb darkening: the chord over the radius is the distance from the disk centre
     float r = saturate(chord * (1.0 / MOON_RADIUS));
-    float limb = lerp(1.0 - MOON_LIMB, 1.0, sqrt(1.0 - r * r));
-    float aureole = MOON_AUREOLE * exp(-max(chord - MOON_RADIUS, 0.0) * (1.0 / MOON_AUREOLE_FALLOFF));
-    return MOON_TINT * (MOON_LUMINANCE * _MoonDirAmt.w * lerp(aureole, limb, disk));
+    float limb = 1.0 - MOON_LIMB * (1.0 - sqrt(1.0 - r * r));
+    // the two aureoles, from the rim out
+    float x = max(chord - MOON_RADIUS, 0.0);
+    float ring = exp(-x * (1.0 / MOON_RING_WIDTH));
+    float halo = MOON_HALO / (1.0 + x * x * (1.0 / (MOON_HALO_WIDTH * MOON_HALO_WIDTH)));
+    float3 glow = MOON_TINT * (MOON_RING * ring) + lerp(MOON_HALO_COOL, MOON_TINT, ring) * halo;
+    float amt = _MoonDirAmt.w;
+    return sky * (1.0 - MOON_COVER * disk * saturate(amt)) + (MOON_LUMINANCE * amt) * lerp(glow, MOON_TINT * limb, disk);
 }
 
 // Full-sphere 3D volumetric cumulus raymarching
@@ -704,7 +718,7 @@ float3 EvaluateSkyWithClouds(float3 rd, float3 sunDir, uint2 pixel)
     // cobalt over World 1 at midday, a royal blue at the blue hour; 0 = none), then the moon -
     // both behind the clouds
     skyColor *= lerp(float3(1.0, 1.0, 1.0), 1.0 + _LookSky.rgb, smoothstep(0.02, 0.40, rd.y));
-    skyColor += MoonRadiance(rd);
+    skyColor = MoonOverSky(skyColor, rd);
     BlendCirrusClouds(rd, sunDir, skyColor);
 
     float absY = abs(rd.y);
@@ -2854,6 +2868,11 @@ float3 GradeOklab(float3 c)
     float3 lab = LinearToOklab(c);
     float L = lab.x;
     float wS = smoothstep(GRADE_SHADOW_LO, GRADE_SHADOW_HI, L) * (1.0 - smoothstep(GRADE_SHADOW_END_LO, GRADE_SHADOW_END_HI, L));
+    // an opt-in hue gate on the shade tint (_LookGlow.w; 0 = every hue): colours that already
+    // lean its way are spared - a cool tint then turns the warm rock in the shade slate / blue-
+    // violet without saturating the blue sky of the same lightness
+    float2 shDir = _LookSplit.xy / max(length(_LookSplit.xy), 1e-6);
+    wS *= 1.0 - _LookGlow.w * smoothstep(-0.02, 0.03, dot(lab.yz, shDir));
     float wH = smoothstep(GRADE_HIGH_LO, GRADE_HIGH_HI, L) * (1.0 - smoothstep(GRADE_WHITE_LO, 1.0, L));
     // highlights of the tint's own hue only (zero tint: no direction, no change)
     float2 hiDir = _LookSplit.zw / max(length(_LookSplit.zw), 1e-6);
@@ -2917,6 +2936,11 @@ float VeilFarAlpha(float hitT)
     if (_LookBloom.y <= 0.0) return 1.0;
     return 2.0 - ((hitT <= 0.0) ? 0.0 : exp(-max(hitT - _LookBloom.z, 0.0) * _LookBloom.w));
 }
+// The darkening of the ambient light underground (_LookLight.w) sets in this far below y = 0
+// (the surface: the block tops, the streets and the shallow wells keep their light) and is full
+// from here on (the halls)
+static const float LOOK_DEEP_FROM = 10.0;
+static const float LOOK_DEEP_FULL = 40.0;
 
 [numthreads(8, 8, 1)]
 void CSResolve(uint3 id : SV_DispatchThreadID)
@@ -2967,9 +2991,16 @@ void CSResolve(uint3 id : SV_DispatchThreadID)
     float3 hitPos = ro + rd * hitT;
     float4 directAO = _DirectAOIn.Load(int3(id.xy, 0));
     float3 ambient = _GIIn.Load(int3(id.xy, 0)).rgb;
+    // exp/dreamy-post (src/look.rs; 0 = none): World 1's halls underground sink further - the
+    // ambient light of the terrain darkened with depth below the surface (by height: smooth, no
+    // jump between views; the shafts of sunlight keep their strength). Not on the ball, the
+    // crystals or an F8 view (albedo exactly 1).
+    ambient *= 1.0 - _LookLight.w * smoothstep(LOOK_DEEP_FROM, LOOK_DEEP_FULL, -hitPos.y) * (any(albedoData.rgb != 1.0) ? 1.0 : 0.0);
 
-    // sun light x the denoised sun-disk soft shadow; ambient (indirect + sky reflections)
-    float3 directLight = directAO.rgb * _ShadowIn.Load(int3(id.xy, 0)).x;
+    // sun light x the denoised sun-disk soft shadow (exp/dreamy-post: x the time of day's tint
+    // of it - a calmer, less orange low sun on World 2's rock at the blue hour); ambient
+    // (indirect + sky reflections)
+    float3 directLight = directAO.rgb * _ShadowIn.Load(int3(id.xy, 0)).x * (1.0 + _LookLight.rgb);
     float contactAO = directAO.a;
 
     // colored multi-bounce AO on the indirect light (albedo 1 / AO 1 for the ball and the
@@ -3617,18 +3648,30 @@ static const float BLOOM_KNEE = 0.6;
 // quarter of its excess (sunlit white walls, the sky glow: no blooming expansion).
 static const float BLOOM_MIX = 0.24;
 
+float4 BloomTap4(float2 uv)
+{
+    return _BloomSrc.SampleLevel(s_LinearClamp, uv, 0.0);
+}
 float3 BloomTap(float2 uv)
 {
-    return _BloomSrc.SampleLevel(s_LinearClamp, uv, 0.0).rgb;
+    return BloomTap4(uv).rgb;
 }
 
-// Soft-knee threshold on the exposed luminance
-float3 BloomPrefilter(float3 c)
+// Soft-knee threshold on the exposed luminance. a: the resolved alpha (1 + the optical veil's
+// far weight: 2 on the sky, toward 2 on the far terrain; 1 with the look off)
+float3 BloomPrefilter(float3 c, float a)
 {
     float br = LuminanceRGB(c * ExposureNow());
     float soft = clamp(br - BLOOM_THRESHOLD + BLOOM_KNEE, 0.0, 2.0 * BLOOM_KNEE);
     soft = soft * soft / (4.0 * BLOOM_KNEE + 1e-4);
-    return c * (max(soft, br - BLOOM_THRESHOLD) / max(br, 1e-4));
+    float share = max(soft, br - BLOOM_THRESHOLD) / max(br, 1e-4);
+    // exp/dreamy-post highlight glow (src/look.rs; 0 = none): a share of the near sunlit faces
+    // that sit well under the threshold - the white walls at noon, the lit rock - so they bloom
+    // softly while the mid tones and the shade stay out of it (a ramp on the exposed luminance
+    // set per world and time of day). Not on the sky: the sun's own bloom stays as it was.
+    float t = saturate((br - _LookGlow.y) * _LookGlow.z);
+    float glow = (DebugViewActive() ? 0.0 : _LookGlow.x) * (t * t * (3.0 - 2.0 * t)) * saturate(2.0 - a);
+    return c * max(share, glow);
 }
 
 // Karis weight: tiny very bright spots do not dominate the average (no flicker)
@@ -3646,26 +3689,26 @@ void CSBloomDown(uint3 id : SV_DispatchThreadID)
     _BloomSrc.GetDimensions(sw, sh);
     float2 uv = (float2(id.xy) + 0.5) / float2(w, h);
     float2 ts = 1.0 / float2(sw, sh);
-    float3 c = BloomTap(uv);
-    float3 a = BloomTap(uv + float2(-ts.x, -ts.y));
-    float3 b = BloomTap(uv + float2(ts.x, -ts.y));
-    float3 d = BloomTap(uv + float2(-ts.x, ts.y));
-    float3 e = BloomTap(uv + float2(ts.x, ts.y));
+    float4 c4 = BloomTap4(uv);
+    float4 a4 = BloomTap4(uv + float2(-ts.x, -ts.y));
+    float4 b4 = BloomTap4(uv + float2(ts.x, -ts.y));
+    float4 d4 = BloomTap4(uv + float2(-ts.x, ts.y));
+    float4 e4 = BloomTap4(uv + float2(ts.x, ts.y));
     float3 result;
     if (_StepSize == 1)
     {
-        // first level: threshold, Karis-weighted average
-        c = BloomPrefilter(c);
-        a = BloomPrefilter(a);
-        b = BloomPrefilter(b);
-        d = BloomPrefilter(d);
-        e = BloomPrefilter(e);
+        // first level: threshold (the resolved alpha: the highlight glow's far weight), Karis-weighted average
+        float3 c = BloomPrefilter(c4.rgb, c4.a);
+        float3 a = BloomPrefilter(a4.rgb, a4.a);
+        float3 b = BloomPrefilter(b4.rgb, b4.a);
+        float3 d = BloomPrefilter(d4.rgb, d4.a);
+        float3 e = BloomPrefilter(e4.rgb, e4.a);
         float wc = 4.0 * KarisWeight(c), wa = KarisWeight(a), wb = KarisWeight(b), wd = KarisWeight(d), we = KarisWeight(e);
         result = (c * wc + a * wa + b * wb + d * wd + e * we) / (wc + wa + wb + wd + we);
     }
     else
     {
-        result = (c * 4.0 + a + b + d + e) * 0.125;
+        result = (c4.rgb * 4.0 + a4.rgb + b4.rgb + d4.rgb + e4.rgb) * 0.125;
     }
     _BloomOut[id.xy] = float4(result, 1.0);
 }
@@ -3748,7 +3791,7 @@ void CSToneMap(uint3 id : SV_DispatchThreadID)
     float4 hdr = _BloomSrc.Load(int3(id.xy, 0));
     float2 uv = (float2(id.xy) + 0.5) / float2(w, h);
     float3 bloom = _BloomAdd.SampleLevel(s_LinearClamp, uv, 0.0).rgb;
-    float3 bright = BloomPrefilter(hdr.rgb);
+    float3 bright = BloomPrefilter(hdr.rgb, hdr.a);
     float3 color = hdr.rgb + BLOOM_MIX * (bloom * 0.25 - bright);
     if (!DebugViewActive()) color = OpticalVeil(color, bright, uv, hdr.a);
     _BloomOut[id.xy] = float4(ToDisplay(color), min(hdr.a, 1.0)); // a: 1 = rendered (CSCAS), 0 = none
