@@ -39,6 +39,13 @@ const TIME_WEIGHT: [f32; 5] = [0.85, 1.0, 0.95, 0.85, 0.0];
 /// Strength per world (exposed units per unit of the mask, before the shader's soft ceiling;
 /// World 2 has none)
 const STRENGTH: [f32; 3] = [0.6, 0.0, 0.6];
+/// World 3's strength factor per time of day (as TIME_WEIGHT). The low golden-hour sun never
+/// reaches into the caves (a CPU search over the roofed spots: none of 764 sees it, where the
+/// noon sun reaches 94 of the 445 with the gate open), so its curtains come from the sky glow
+/// in the openings alone, far from the sun (the mask's base sun weight): lifted so the gold
+/// shows. The shader's soft ceiling still bounds the light. (World 1's halls look straight up
+/// at any time and keep 1.)
+const W3_TIME_BOOST: [f32; 5] = [1.0, 1.0, 1.0, 3.0, 3.0];
 /// Tints (normalised to luminance 1 in `tint`), per time of day as in TIME_WEIGHT
 const TINT_W1: [[f32; 3]; 5] = [
     [0.90, 0.98, 1.00],
@@ -84,6 +91,12 @@ fn at_tod<T: Copy>(table: &[T; 5], tod: f32, mix: impl Fn(T, T, f32) -> T) -> T 
 /// The time-of-day weight (0 at blue hour)
 pub fn time_weight(tod: f32) -> f32 {
     at_tod(&TIME_WEIGHT, tod, |a, b, t| a + (b - a) * t)
+}
+
+/// The strength of world `world` at time of day `tod` (before the gate)
+pub fn strength(world: usize, tod: f32) -> f32 {
+    let boost = if world == 2 { at_tod(&W3_TIME_BOOST, tod, |a, b, t| a + (b - a) * t) } else { 1.0 };
+    STRENGTH[world.min(2)] * boost
 }
 
 /// The tint of world `world` at time of day `tod`, luminance 1
@@ -144,7 +157,7 @@ impl Shafts {
 /// shaft_tint.w > 0 means record the shaft passes this frame. Returns the gate as recorded
 /// (with the time of day; 0: shut).
 pub fn fill(params: &mut FrameParams, world: usize, tod: f32, gate: f32, view_proj: &Mat4) -> f32 {
-    let strength = STRENGTH[world.min(2)];
+    let strength = strength(world, tod);
     let g = effective(gate * time_weight(tod));
     if g <= 0.0 || strength <= 0.0 {
         params.shaft_sun = [0.0; 4];
@@ -373,6 +386,27 @@ mod tests {
             let w = time_weight(i as f32 * 0.01);
             assert!((w - prev).abs() < 0.01, "tod {}", i as f32 * 0.01);
             prev = w;
+        }
+    }
+
+    /// World 3's golden hour lifted (sky-lit curtains), its noon / late afternoon and World 1 as
+    /// they were; the light (strength x time weight) continuous over the day
+    #[test]
+    fn golden_lift_world3_only() {
+        assert_eq!(strength(2, 3.0), 3.0 * STRENGTH[2]);
+        for tod in [0.0, 1.0, 2.0] {
+            assert_eq!(strength(2, tod), STRENGTH[2], "tod {tod}");
+        }
+        for tod in [0.0, 1.0, 2.0, 3.0, 3.5] {
+            assert_eq!(strength(0, tod), STRENGTH[0], "tod {tod}");
+        }
+        assert_eq!(strength(1, 3.0), 0.0);
+        let mut prev = strength(2, 0.0) * time_weight(0.0);
+        for i in 1..=400 {
+            let tod = i as f32 * 0.01;
+            let x = strength(2, tod) * time_weight(tod);
+            assert!((x - prev).abs() < 0.02, "tod {tod}");
+            prev = x;
         }
     }
 
