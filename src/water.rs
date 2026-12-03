@@ -658,6 +658,67 @@ mod tests {
         assert!(!SRC[start..end].contains("floorDist") && !SRC[start..end].contains("min(mengerDist"));
     }
 
+    /// CSWater's far-floor fix-up over the water: a hit at `ph` is taken down onto the floor only
+    /// where the floor is the nearest surface to it (World 1's field holds the floor plane, so
+    /// that is where the field equals the height over the floor)
+    fn floor_nearest(ph: Vec3) -> bool {
+        crate::sdf::evaluate(ph, 4, TerrainType::MengerCathedral) >= ph.y - FLOOR_Y - 1e-3
+    }
+
+    #[test]
+    fn far_floor_fixup_spares_wall_feet() {
+        let start = SRC.find("void CSWater(").unwrap();
+        assert!(SRC[start..].contains("floorHit = hitH < WaterMengerSDF(ro + rd * tEnd);"));
+        // Grazing rays (2 % down) stopped on a pillar's face 0.5-2 m over the floor: the water
+        // plane under such a ray lies tens of metres behind the face, often in the open beyond,
+        // and that test alone flooded the wall's foot (triangles along the waterline)
+        let (mut feet, mut flooded_before) = (0, 0);
+        for k in 0..64 {
+            let z = 3.1 + k as f32 * 1.93;
+            for i in 0..2560 {
+                let x = -64.0 + i as f32 * 0.05;
+                if !(pillar(x, z) && !pillar(x + 0.05, z)) {
+                    continue;
+                }
+                for h in [0.5f32, 1.0, 2.0] {
+                    let ph = Vec3::new(x + 0.06, FLOOR_Y + h, z);
+                    if crate::sdf::evaluate(ph, 4, TerrainType::MengerCathedral) > 0.1 {
+                        continue; // an opening at this height, not a face
+                    }
+                    feet += 1;
+                    flooded_before += usize::from(!pillar(ph.x - (h - DEPTH) / 0.02, z));
+                    assert!(!floor_nearest(ph), "{ph:?}");
+                }
+            }
+        }
+        assert!(feet > 100 && flooded_before > feet / 10, "{flooded_before} of {feet}");
+        // the open floor: a stopped grazing ray over it (up to 0.06 t, the far dark line) is
+        // still taken down onto it
+        let [x, z] = open_spot(12.0);
+        for h in [0.4f32, 1.0, 2.0, 3.0] {
+            assert!(floor_nearest(Vec3::new(x, FLOOR_Y + h, z)), "{h}");
+        }
+    }
+
+    #[test]
+    fn reflection_is_hazed_as_the_direct_view() {
+        // The reflection's only fog is the cave haze over both legs, the direct view's fog at the
+        // mirrored point's distance: it carries on from the wall above the waterline. A fade of
+        // its own over the reflected leg bent a corridor's walls into a bright pool; one over the
+        // whole path fogged it twice (a bright sheet along the far waterline)
+        let start = SRC.find("float3 WaterReflection(").unwrap();
+        let body = &SRC[start..start + SRC[start..].find("\n}").unwrap()];
+        assert!(body.contains("float od = odCam + t * CaveHazeDensity("));
+        assert!(!body.contains("smoothstep(") && !body.contains("lerp(W1Colour"));
+        // a ray out of steps or range is lit as the face it ran along, as a hit is (as a wall
+        // facing back it read as dark streaks down the corridor)
+        assert!(!body.contains(": -r") && !body.contains("W1_WALL"));
+        assert!(body.contains("c = W1Colour(n) * e;"));
+        // skipped only where the camera's leg alone lets less than 1/256 through
+        assert!(SRC.contains("if (reflW > 0.001 && haze < 1.0 - 1.0 / 256.0)"));
+        assert!(shader_f32("WATER_REFL_MAX") >= 160.0);
+    }
+
 
     // ---- shallow-water waves -----------------------------------------------------------
 

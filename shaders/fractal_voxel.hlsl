@@ -3156,7 +3156,7 @@ static const float WATER_ETA = 0.7502;           // air / water (1 / 1.333)
 static const float WATER_PATH_MAX = 3.0;         // m: the longest path through the water counted
 static const float WATER_SHIFT_MAX = 24.0;       // pixels: the refraction's largest image shift
 static const int WATER_REFL_STEPS = 24;          // the reflection march (the Menger alone)
-static const float WATER_REFL_MAX = 160.0;       // m
+static const float WATER_REFL_MAX = 220.0;       // m: its range
 static const int WATER_SUN_STEPS = 20;           // its sun visibility (the baked distance volume)
 
 // Band limit of one wave: 0 where it would alias (wavelength / footprint <= 2), 1 from 4
@@ -3494,7 +3494,6 @@ float3 WaterBody(float3 c, float path, float3 amb)
 float3 WaterReflection(float3 pw, float3 r, float odCam, float3 sunDir, float3 caveColor)
 {
     float t = 0.0;
-    bool hit = false;
     bool escaped = false;
     [loop]
     for (int i = 0; i < WATER_REFL_STEPS; i++)
@@ -3508,13 +3507,17 @@ float3 WaterReflection(float3 pw, float3 r, float odCam, float3 sunDir, float3 c
         float d = WaterMengerSDF(p);
         if (d < 0.01 + 0.002 * t)
         {
-            hit = true;
             break;
         }
         t += d;
         if (t > WATER_REFL_MAX) break;
     }
     t = min(t, WATER_REFL_MAX);
+    // No fade of its own into the haze: the cave haze over both legs (below) is the direct
+    // view's fog at the mirrored point's distance, so the reflection carries on from the wall
+    // above the waterline at every distance. A fade over the reflected leg bent a corridor's
+    // wall reflections into a bright pool; one over the whole path fogged the reflection twice
+    // (a flat bright sheet with a hard edge along the far waterline)
     float3 c;
     [branch]
     if (escaped)
@@ -3523,14 +3526,16 @@ float3 WaterReflection(float3 pw, float3 r, float odCam, float3 sunDir, float3 c
     }
     else
     {
-        // a hit: its face. Out of steps or range: the end point taken as a wall facing back, so
-        // hit and miss shade alike and nothing flips to the sky as the ripples move
+        // a hit: its face. A ray out of steps or range has run along a face (the wall it
+        // grazes, or a corridor's sides far down it): lit as the face it is nearest to, as a hit
+        // there is, so hits and misses shade alike (lit as a wall facing back, the misses read
+        // as dark streaks down the corridor)
         float3 ph = pw + r * t;
-        float3 n = hit ? SnapToMajorAxis(WaterMengerNormal(ph), r) : -r;
+        float3 n = SnapToMajorAxis(WaterMengerNormal(ph), r);
         float3 e = WaterAmbient(ph, n, r, sunDir);
         float ndl = dot(n, sunDir);
         [branch]
-        if (hit && ndl > 0.0 && sunDir.y > 0.0)
+        if (ndl > 0.0 && sunDir.y > 0.0)
         {
             e += EvaluateSunColor(sunDir) * (1.0 + _LookLight.rgb) * (ndl * WaterSunVis(ph + n * 0.75, sunDir));
         }
@@ -3539,12 +3544,7 @@ float3 WaterReflection(float3 pw, float3 r, float odCam, float3 sunDir, float3 c
         {
             e += DynamicIrradiance(ph, n);
         }
-        c = (hit ? W1Colour(n) : W1_WALL) * e;
-        // far away: the corridor's own haze. A ray that found nothing within its steps or range
-        // has looked down a long corridor, and lit as a wall it read darker than the fog behind
-        // the water (the far edge's dark band). Hits fade over the same distances, so a hit and
-        // a miss still shade alike wherever the ripples move the end point
-        c = lerp(c, caveColor, smoothstep(40.0, WATER_REFL_MAX, t));
+        c = W1Colour(n) * e;
     }
     // the ball (analytic), shaded as the raymarch's ball with the dim cave environment
     float tBall = (_PlayerState.z > 0.5) ? RaySphereHit(pw, r, _PlayerPosRadius.xyz, _PlayerPosRadius.w) : NO_HIT;
@@ -3597,14 +3597,24 @@ void CSWater(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     // test). So from ~140 m on a grazing ray stops over the water plane, and the water ended
     // there in a straight line: the far dark band. An upward face inside the shell over the
     // floor is the floor; a stopped ray's is too, where the water plane under it is open (not
-    // a pillar's section). Either hit is taken down onto the floor
+    // a pillar's section). Either hit is taken down onto the floor - over the water only where
+    // the floor is the nearest surface to it. At a wall's or an opening's foot a shell hit or a
+    // stopped ray takes the faceted normal of the floor beside it, and the water plane under a
+    // grazing ray lies far behind the wall it stopped at (in the open beyond): that alone cut
+    // triangles of water into the walls along the waterline
     float3 nHit = _WaterNormalIn.Load(int3(id.xy, 0)).xyz;
     [branch]
     if (tEnd < 1e8 && rd.y < -1e-5 && nHit.y > 0.7)
     {
         float hitH = ro.y + rd.y * tEnd - WATER_FLOOR_Y;
-        if (hitH < max(_VoxelSize * 0.45, tEnd * 0.0025) * 1.1 + 0.02
-            || (tEnd > _LodDistance && hitH < tEnd * 0.06 && !WaterPillar((ro + rd * tw).xz)))
+        bool floorHit = hitH < max(_VoxelSize * 0.45, tEnd * 0.0025) * 1.1 + 0.02
+            || (tEnd > _LodDistance && hitH < tEnd * 0.06 && !WaterPillar((ro + rd * tw).xz));
+        [branch]
+        if (floorHit && hitH > WATER_Y - WATER_FLOOR_Y)
+        {
+            floorHit = hitH < WaterMengerSDF(ro + rd * tEnd);
+        }
+        if (floorHit)
         {
             tEnd = (WATER_FLOOR_Y - ro.y) / rd.y;
         }
@@ -3679,9 +3689,9 @@ void CSWater(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
             bottom = WaterBody(max(bottom - fog, 0.0), min(drop / max(-rr0.y, 0.3), WATER_PATH_MAX), amb * (1.0 - haze)) + fog;
 
             // the reflection, faded out as the eye comes down to the water (src/water.rs). Its
-            // colour fades to the haze's over the camera's leg as well (WaterReflection): where
-            // that leg alone lets less than 1/256 through (the far corridor), the march could not
-            // change the pixel and is skipped
+            // colour takes the haze over the camera's leg as well (WaterReflection): where that
+            // leg alone lets less than 1/256 through, the march could not change the pixel and
+            // is skipped
             float reflW = fresnel * _WaterParams.z;
             float3 refl = gs_WaterCaveColor;
             [branch]
