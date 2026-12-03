@@ -11,6 +11,9 @@
 //!      same frame each way). The title shows "LS ON / OFF gate g": g the gate recorded this
 //!      frame (0: the shaft passes skipped), and the shaft passes' GPU time as "LS"
 //!  U   drop onto a cave floor below (World 1 Menger halls, World 3 roofed caves)
+//!  H   the water on World 1's lowest floor (src/water.rs) on / off (with F7: the same frame
+//!      each way). The title shows "WT ON / OFF gate g" and the water pass's GPU time as "WT"
+//!  Y   drop onto World 1's lowest floor, into the water (an open spot near the ball)
 //!  T   step the time of day (smooth transition)
 //!  F7  freeze the simulation (camera, ball, time of day) for A/B screenshots
 //!  F8  cycle the shader debug views (0 off, 1 AO, 2 voxel AO, 3 SDF AO, 4 shadow, 5 sun,
@@ -76,6 +79,8 @@ pub struct Dev {
     pub look_off: bool,
     /// B: the light shafts off
     pub shafts_off: bool,
+    /// H: the water off
+    pub water_off: bool,
     /// Total floating-origin shift since the world was loaded (title: absolute position)
     origin_offset: Vec3,
     origin_shifts: u32,
@@ -99,6 +104,7 @@ impl Dev {
             lights_off: false,
             look_off: false,
             shafts_off: false,
+            water_off: false,
             origin_offset: Vec3::ZERO,
             origin_shifts: 0,
             unpack_ms,
@@ -148,6 +154,12 @@ impl Dev {
                 moved = true;
             }
         }
+        if input.pressed(b'Y' as usize) && ws.preset().terrain == TerrainType::MengerCathedral {
+            if let Some(target) = ws.field.find_flooded_spot(player.body.pos) {
+                teleport(target, player, camera, probe);
+                moved = true;
+            }
+        }
         if input.pressed(b'T' as usize) {
             ws.set_phase((ws.phase + 1) % TIME_PHASES.len());
         }
@@ -159,6 +171,9 @@ impl Dev {
         }
         if input.pressed(b'B' as usize) {
             self.shafts_off = !self.shafts_off;
+        }
+        if input.pressed(b'H' as usize) {
+            self.water_off = !self.water_off;
         }
         if input.pressed(VK_F7) {
             self.paused = !self.paused;
@@ -183,11 +198,12 @@ impl Dev {
         audio_ok: bool,
         dyn_count: u32,
         shaft_gate: f32,
+        water_gate: f32,
     ) {
         let d = &renderer.diag;
         self.stat_frames += 1;
         self.frame_peak = self.frame_peak.max(dt);
-        if d.pass_count == 17 || d.pass_count == 21 {
+        if crate::gpu_diag::pass_layout(d.pass_count).is_some() {
             self.irr_peak = self.irr_peak.max(d.pass_ms[0]);
         }
         let elapsed = self.stat_time.elapsed().as_secs_f32();
@@ -197,31 +213,32 @@ impl Dev {
         let fps = self.stat_frames as f32 / elapsed;
         let abs = player.body.pos - self.origin_offset;
         // GPU time per pass: irradiance update, raymarch, shadow temporal, shadow filter (2),
-        // resolve, auto exposure, bloom (7), light shafts (mask + blur x3, only with the gate
-        // open: 21 passes instead of 17), tone map, CAS, copy / present (AE listed last: the
-        // order the tools parse)
+        // resolve, water (only with its gate open), auto exposure, bloom (7), light shafts (mask
+        // + blur x3, only with their gate open), tone map, CAS, copy / present (AE listed last:
+        // the order the tools parse; WT / LS 0 while skipped)
         let pm = &d.pass_ms[..d.pass_count];
-        let passes = if pm.len() == 17 || pm.len() == 21 {
+        let passes = if let Some((w, ls)) = crate::gpu_diag::pass_layout(pm.len()) {
             let tm = pm.len() - 3;
             format!(
-                " (IRR {:.2} RM {:.2} TP {:.2} AT {:.2} RS {:.2} BL {:.2} LS {:.3} TM {:.2} CAS {:.2} CP {:.2} AE {:.2})",
+                " (IRR {:.2} RM {:.2} TP {:.2} AT {:.2} RS {:.2} BL {:.2} LS {:.3} WT {:.3} TM {:.2} CAS {:.2} CP {:.2} AE {:.2})",
                 pm[0],
                 pm[1],
                 pm[2],
                 pm[3] + pm[4],
                 pm[5],
-                pm[7..14].iter().sum::<f32>(),
-                pm[14..tm].iter().sum::<f32>(),
+                pm[7 + w..14 + w].iter().sum::<f32>(),
+                if ls > 0 { pm[14 + w..14 + w + ls].iter().sum::<f32>() } else { 0.0 },
+                if w > 0 { pm[6] } else { 0.0 },
                 pm[tm],
                 pm[tm + 1],
                 pm[tm + 2],
-                pm[6]
+                pm[6 + w]
             )
         } else {
             String::new()
         };
         let title = format!(
-            "Rolling Through Voxel Worlds [dev] | {:.1} FPS | GPU {:.2} ms{} | peak IRR {:.2} frame {:.1} ms | AE {:+.2} EV (target {:+.2}) scene {:.2} ({:.2}) | {}x{} -> {}x{} | {} | {} | [{}] {} | Speed {:.1} (Max {:.1}) | Energy {:.0}/{:.0} Charge {:.0}/{:.0} | FOV {:.0} | Enc {:.2} Room {:.2} | bake {:.1}+{:.1}+{:.1} ms unpack {:.2} ms | abs {:.0},{:.0} y {:.0} shifts {}{}{}{} | DL {}{}{} | LS {} gate {:.2}",
+            "Rolling Through Voxel Worlds [dev] | {:.1} FPS | GPU {:.2} ms{} | peak IRR {:.2} frame {:.1} ms | AE {:+.2} EV (target {:+.2}) scene {:.2} ({:.2}) | {}x{} -> {}x{} | {} | {} | [{}] {} | Speed {:.1} (Max {:.1}) | Energy {:.0}/{:.0} Charge {:.0}/{:.0} | FOV {:.0} | Enc {:.2} Room {:.2} | bake {:.1}+{:.1}+{:.1} ms unpack {:.2} ms | abs {:.0},{:.0} y {:.0} shifts {}{}{}{} | DL {}{}{} | LS {} gate {:.2} | WT {} gate {:.2}",
             fps,
             d.gpu_ms,
             passes,
@@ -264,6 +281,8 @@ impl Dev {
             if self.look_off { " | LOOK off" } else { "" },
             if self.shafts_off || self.look_off { "OFF" } else { "ON" },
             shaft_gate,
+            if self.water_off || self.look_off { "OFF" } else { "ON" },
+            water_gate,
         );
         unsafe {
             let _ = SetWindowTextW(hwnd, &HSTRING::from(title));

@@ -13,6 +13,21 @@ const STAMPS_PER_SLOT: u32 = 24;
 /// Per-segment GPU times kept in `pass_ms` (dispatches + final copy/present)
 pub const MAX_PASS_TIMES: usize = STAMPS_PER_SLOT as usize - 1;
 
+/// The frame's pass layout from its segment count (main.rs record_passes): 17 segments, plus 1
+/// with the water pass (after the resolve) and 4 with the light-shaft passes (after the
+/// bloom). Returns (water passes, shaft passes), or None for a frame of another shape (a bake)
+pub fn pass_layout(segments: usize) -> Option<(usize, usize)> {
+    match segments {
+        17 => Some((0, 0)),
+        18 => Some((1, 0)),
+        21 => Some((0, 4)),
+        22 => Some((1, 4)),
+        _ => None,
+    }
+}
+// The longest frame (water and shafts): every segment has its timestamp
+const _: () = assert!(MAX_PASS_TIMES >= 22);
+
 /// Read-back buffers of one in-flight frame slot
 struct SlotReadback {
     /// Timestamps (frame start, after each dispatch, end) of the slot's last frame
@@ -207,5 +222,19 @@ impl GpuDiag {
             }
         }
         self.slots[slot].stamp_count = 0;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pass_layouts_by_segment_count() {
+        assert_eq!(pass_layout(17), Some((0, 0)));
+        assert_eq!(pass_layout(18), Some((1, 0)));
+        assert_eq!(pass_layout(21), Some((0, 4)));
+        assert_eq!(pass_layout(22), Some((1, 4)));
+        assert_eq!(pass_layout(19), None);
     }
 }

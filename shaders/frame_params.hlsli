@@ -70,6 +70,9 @@ cbuffer FrameParams : register(b0)
     // ---- Light shafts (exp/cave-lightshafts; src/shaft.rs): _ShaftTint.w 0 = none ----
     float4 _ShaftSun;          // CSShaftBlur: the direction to the sun in clip space (x, y, w; z unused), the homogeneous point the streaks run from
     float4 _ShaftTint;         // CSToneMap: rgb tint (linear, luminance 1), w strength x gate (0: the shaft passes did not run this frame)
+
+    // ---- Still water on World 1's lowest floor (exp/w1-underground-water; src/water.rs) ----
+    float4 _WaterParams;       // CSWater: x gate (blend weight; 0: CSWater did not run and the later passes read Resolved), y ripple time (s, wraps every 100 s, held by F7), z the reflection's share by the eye height over the water (0 at the surface), w unused
 };
 
 // Per-pass root constants (4 x 32-bit)

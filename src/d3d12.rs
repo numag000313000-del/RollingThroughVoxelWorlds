@@ -162,9 +162,15 @@ pub struct FrameParams {
     /// streaks of CSShaftBlur run from
     pub shaft_sun: [f32; 4],
     /// rgb tint (linear, luminance 1; CSToneMap), w strength x gate (0: the shaft passes are
-    /// not recorded this frame and the tone map skips them). The cbuffer ends here: 1088 B (the
-    /// struct is padded to its 256 B alignment)
+    /// not recorded this frame and the tone map skips them)
     pub shaft_tint: [f32; 4],
+
+    // ---- Still water on World 1's lowest floor (src/water.rs; exp/w1-underground-water) ----
+    /// CSWater: x gate (blend weight; 0: CSWater is not recorded this frame and the later
+    /// passes read Resolved), y ripple time (s, wraps every 100 s, held by F7), z the
+    /// reflection's share by the eye height over the water (0 at the surface), w unused. The
+    /// cbuffer ends here: 1104 B (the struct is padded to its 256 B alignment)
+    pub water: [f32; 4],
 }
 
 const _: () = assert!(size_of::<FrameParams>() == 1280);
@@ -193,6 +199,7 @@ const _: () = {
     assert!(offset_of!(FrameParams, look_glow) == 1040);
     assert!(offset_of!(FrameParams, shaft_sun) == 1056);
     assert!(offset_of!(FrameParams, shaft_tint) == 1072);
+    assert!(offset_of!(FrameParams, water) == 1088);
 };
 
 /// Intermediate textures. Index into `Targets::tex`.
@@ -229,8 +236,11 @@ pub enum Tex {
     /// (mask -> 0, blur 0 -> 1 -> 0 -> 1; the tone map reads 1)
     Shaft0,
     Shaft1,
+    /// The resolved image with the water (src/water.rs: CSWater, World 1 underground); the later
+    /// passes read it instead of Resolved while the water's gate is open
+    WaterHdr,
 }
-const TEX_COUNT: usize = 23;
+const TEX_COUNT: usize = 24;
 
 impl Tex {
     /// Size for the given output and internal resolutions
@@ -281,6 +291,7 @@ impl Tex {
         Tex::Exposure1,
         Tex::Shaft0,
         Tex::Shaft1,
+        Tex::WaterHdr,
     ];
 }
 
