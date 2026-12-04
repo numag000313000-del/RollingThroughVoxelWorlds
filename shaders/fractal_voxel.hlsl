@@ -440,6 +440,58 @@ float ValueNoise3D(float3 p)
     return lerp(nxy0, nxy1, u.z);
 }
 
+// The material patterns over world x / z repeat over WORLD_REPEAT, the floating origin's shift
+// (whole 256 m periods), or a shift swapped them under the unchanged ground: n whole lattice
+// cells per period, wrapped there (y never shifts and keeps its own scale), and whole sine
+// cycles per period (MAT_CYCLE)
+static const float MAT_CYCLE = TWO_PI_VAL / WORLD_REPEAT;   // rad / m: one cycle per period
+
+int WrapCell(int i, int n)
+{
+    int m = i % n;
+    return (m < 0) ? m + n : m;
+}
+
+// ValueNoise2D at xz * n / WORLD_REPEAT + offset, its lattice wrapped every n cells
+float PatternNoise2D(float2 xz, int n, float offset)
+{
+    float2 p = xz * ((float)n / WORLD_REPEAT) + offset;
+    float2 fl = floor(p);
+    int2 i = (int2)fl;
+    float2 f = p - fl;
+    float2 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    int x0 = WrapCell(i.x, n);
+    int z0 = WrapCell(i.y, n);
+    int x1 = (x0 + 1 == n) ? 0 : x0 + 1;
+    int z1 = (z0 + 1 == n) ? 0 : z0 + 1;
+
+    float n00 = dot(Grad2D(int2(x0, z0)), f - float2(0.0, 0.0));
+    float n10 = dot(Grad2D(int2(x1, z0)), f - float2(1.0, 0.0));
+    float n01 = dot(Grad2D(int2(x0, z1)), f - float2(0.0, 1.0));
+    float n11 = dot(Grad2D(int2(x1, z1)), f - float2(1.0, 1.0));
+    return saturate(lerp(lerp(n00, n10, u.x), lerp(n01, n11, u.x), u.y) * 0.72 + 0.5);
+}
+
+// ValueNoise3D at (x n / WORLD_REPEAT, y, z n / WORLD_REPEAT) + offset, x / z wrapped every n cells
+float PatternNoise3D(float3 p, int n, float y, float offset)
+{
+    float3 q = float3(p.x * ((float)n / WORLD_REPEAT), y, p.z * ((float)n / WORLD_REPEAT)) + offset;
+    float3 fl = floor(q);
+    int3 i = (int3)fl;
+    float3 f = q - fl;
+    float3 u = f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+    int x0 = WrapCell(i.x, n);
+    int z0 = WrapCell(i.z, n);
+    int x1 = (x0 + 1 == n) ? 0 : x0 + 1;
+    int z1 = (z0 + 1 == n) ? 0 : z0 + 1;
+
+    float nx00 = lerp(Hash31Int(int3(x0, i.y, z0)), Hash31Int(int3(x1, i.y, z0)), u.x);
+    float nx10 = lerp(Hash31Int(int3(x0, i.y + 1, z0)), Hash31Int(int3(x1, i.y + 1, z0)), u.x);
+    float nx01 = lerp(Hash31Int(int3(x0, i.y, z1)), Hash31Int(int3(x1, i.y, z1)), u.x);
+    float nx11 = lerp(Hash31Int(int3(x0, i.y + 1, z1)), Hash31Int(int3(x1, i.y + 1, z1)), u.x);
+    return lerp(lerp(nx00, nx10, u.y), lerp(nx01, nx11, u.y), u.z);
+}
+
 float CloudFBM2D(float2 p)
 {
     float v = 0.0;
@@ -918,7 +970,7 @@ float3 W1Colour(float3 n)
 // burnt-orange layers on either side, a thin ochre accent band now and then
 float3 W2StrataColour(float3 p)
 {
-    float warp = (ValueNoise2D(p.xz * 0.017) - 0.5) * 9.0 + (ValueNoise2D(p.xz * 0.052 + 31.7) - 0.5) * 2.6;
+    float warp = (PatternNoise2D(p.xz, 4, 0.0) - 0.5) * 9.0 + (PatternNoise2D(p.xz, 13, 31.7) - 0.5) * 2.6;
     float h = p.y + warp;
     float band = 0.5 + 0.5 * (0.55 * sin(h * 0.70) + 0.30 * sin(h * 2.05 + 1.3) + 0.15 * sin(h * 4.9 + 0.7));
     float3 c = lerp(W2_IRON, W2_TERRACOTTA, smoothstep(0.04, 0.34, band));
@@ -973,8 +1025,8 @@ float3 MaterialColour(float3 p, float3 n, float3 faceN, float faceW, float hitT,
         {
             // (the coarse streaks, ~1.8 m wide, stay out to ~260 m: within ~45 m of the ball
             // the voxel stair shading hides them, they read on the smooth slopes beyond)
-            float s1 = ValueNoise3D(float3(p.x * 0.55, p.y * 0.032, p.z * 0.55));
-            float s2 = ValueNoise3D(float3(p.x * 1.3, p.y * 0.06, p.z * 1.3) + 7.3);
+            float s1 = PatternNoise3D(p, 141, p.y * 0.032, 0.0);
+            float s2 = PatternNoise3D(p, 333, p.y * 0.06, 7.3);
             float coarseFade = 1.0 - smoothstep(150.0, 260.0, hitT);
             float s = lerp(0.5, s1, coarseFade) * 0.62 + lerp(0.5, s2, fade) * 0.38;
             float streak = smoothstep(0.42, 0.72, s) * streakW;
@@ -987,9 +1039,9 @@ float3 MaterialColour(float3 p, float3 n, float3 faceN, float faceW, float hitT,
         // the sand varies very gently (three oblique waves of 11-18 m: about +-7% brightness
         // and a slight warmer / cooler shift): the wide flats no longer read as one plastic
         // orange sheet. (Sines, not value noise: two 3D noise lookups here cost W2 +0.55 ms.)
-        float v = sin(dot(p.xz, float2(0.31, 0.17)) + 1.3) * 0.5
-                + sin(dot(p.xz, float2(-0.13, 0.41)) + 4.1) * 0.3
-                + sin(dot(p.xz, float2(0.47, -0.29)) + 2.6) * 0.2;
+        float v = sin(dot(p.xz, float2(13.0, 7.0) * MAT_CYCLE) + 1.3) * 0.5
+                + sin(dot(p.xz, float2(-5.0, 17.0) * MAT_CYCLE) + 4.1) * 0.3
+                + sin(dot(p.xz, float2(19.0, -12.0) * MAT_CYCLE) + 2.6) * 0.2;
         float b = saturate(v * 0.75 + 0.5);
         float3 sand = W2_SAND * (lerp(0.93, 1.07, b) * lerp(float3(0.97, 1.0, 1.05), float3(1.03, 0.99, 0.95), b));
         return lerp(c, sand, up * W2_SAND_COVER);
@@ -1006,8 +1058,8 @@ float3 MaterialColour(float3 p, float3 n, float3 faceN, float faceW, float hitT,
     [branch]
     if (steep * crackFade > 0.001)
     {
-        float k1 = ValueNoise3D(float3(p.x * 0.5, p.y * 0.04, p.z * 0.5));
-        float k2 = ValueNoise3D(float3(p.x * 1.6, p.y * 0.08, p.z * 1.6) + 3.1);
+        float k1 = PatternNoise3D(p, 128, p.y * 0.04, 0.0);
+        float k2 = PatternNoise3D(p, 410, p.y * 0.08, 3.1);
         float fineFade = 1.0 - smoothstep(25.0, 60.0, hitT);
         float crack = max(1.0 - smoothstep(0.02, 0.09, abs(k1 - 0.5)), (1.0 - smoothstep(0.0, 0.05, abs(k2 - 0.5))) * 0.6 * fineFade);
         rock *= 1.0 - crack * lerp(0.08, 0.14, k2) * steep * crackFade;
@@ -1025,7 +1077,7 @@ float3 MaterialColour(float3 p, float3 n, float3 faceN, float faceW, float hitT,
     [branch]
     if (abs(m - 0.54) < 0.14 && edgeFade > 0.001)
     {
-        m += ((ValueNoise3D(p * 0.35) - 0.5) * 0.07 + (ValueNoise3D(p * 1.1 + 5.3) - 0.5) * 0.035) * edgeFade;
+        m += ((PatternNoise3D(p, 90, p.y * 0.35, 0.0) - 0.5) * 0.07 + (PatternNoise3D(p, 282, p.y * 1.1, 5.3) - 0.5) * 0.035) * edgeFade;
     }
     float grass = smoothstep(W3_GRASS_LO, W3_GRASS_HI, m);
     // thin dark soil line right below the grass edge (the grass mat's thickness)
@@ -1038,8 +1090,8 @@ float3 MaterialColour(float3 p, float3 n, float3 faceN, float faceW, float hitT,
     // noise always shows)
     // (value noise over xz: the gradient noise varied too little to show)
     // (6-18 m waves only, 1.5x the amplitude: broad sunny / deeper patches, no fine grain)
-    float gn = ValueNoise3D(float3(p.x * 0.06, 3.7, p.z * 0.06)) * 0.55
-             + ValueNoise3D(float3(p.x * 0.14, 9.1, p.z * 0.14)) * 0.45;
+    float gn = PatternNoise3D(p, 15, 3.7, 0.0) * 0.55
+             + PatternNoise3D(p, 36, 9.1, 0.0) * 0.45;
     float sunny = smoothstep(0.45, 0.95, skyVis) * smoothstep(-20.0, 25.0, p.y);
     float shade = 1.0 - smoothstep(0.30, 0.70, skyVis);
     float t = saturate(0.45 + (gn - 0.5) * 3.3 + (sunny - 0.5) * 0.12 - shade * 0.45);

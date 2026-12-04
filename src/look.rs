@@ -703,4 +703,119 @@ mod tests {
             at += i + f.len();
         }
     }
+
+    /// The floating origin moves everything by whole 256 m periods (sdf::WORLD_REPEAT_PERIOD):
+    /// World 2 / 3's material patterns over x / z (MaterialColour, W2StrataColour) must give
+    /// the same albedo there, or the ground's pattern swaps at a shift under the unchanged
+    /// shape and light. Every lattice noise there wraps its n cells per period and every sine
+    /// runs whole cycles per period: each call, mirrored, is the same at p and after shifts.
+    #[test]
+    fn material_patterns_survive_floating_origin_shifts() {
+        assert_eq!(shader_f32("WORLD_REPEAT"), crate::sdf::WORLD_REPEAT_PERIOD);
+        let start = SRC.find("float3 W2StrataColour(").unwrap();
+        let mat = SRC.find("float3 MaterialColour(").unwrap();
+        let section = &SRC[start..mat + SRC[mat..].find("\n}").unwrap()];
+        for old in ["ValueNoise2D(", "ValueNoise3D(", "Hash31("] {
+            assert!(!section.contains(old), "{old} in the material patterns");
+        }
+        let calls = |name: &str| -> Vec<Vec<String>> {
+            section
+                .match_indices(name)
+                .map(|(i, _)| {
+                    let args = &section[i + name.len()..];
+                    args[..args.find(')').unwrap()].split(", ").map(str::to_string).collect()
+                })
+                .collect()
+        };
+        let noise2 = calls("PatternNoise2D(");
+        let noise3 = calls("PatternNoise3D(");
+        let sines: Vec<[f64; 2]> = section
+            .match_indices("sin(dot(p.xz, ")
+            .map(|(i, m)| {
+                let rest = &section[i + m.len()..];
+                let k = rest.strip_prefix("float2(").expect("sin(dot(p.xz, float2(..) * MAT_CYCLE)");
+                let (k, tail) = k.split_once(')').unwrap();
+                assert!(tail.starts_with(" * MAT_CYCLE"), "{k}");
+                let k: Vec<f64> = k.split(", ").map(|v| v.parse().unwrap()).collect();
+                assert!(k.iter().all(|v| v.fract() == 0.0), "{k:?}: whole cycles per period");
+                [k[0], k[1]]
+            })
+            .collect();
+        assert_eq!((noise2.len(), noise3.len(), sines.len()), (2, 8, 3));
+
+        fn hash(mut x: u32) -> u32 {
+            x ^= x >> 16;
+            x = x.wrapping_mul(0x7feb352d);
+            x ^= x >> 15;
+            x = x.wrapping_mul(0x846ca68b);
+            x ^ (x >> 16)
+        }
+        fn hash3(x: i32, y: i32, z: i32) -> f64 {
+            let h = hash((x as u32).wrapping_mul(374761393) ^ (y as u32).wrapping_mul(668265263) ^ (z as u32).wrapping_mul(2147483647));
+            (h & 0x00FF_FFFF) as f64 / 16777216.0
+        }
+        fn grad(x: i32, z: i32) -> [f64; 2] {
+            let a = (hash((x as u32).wrapping_mul(374761393) ^ (z as u32).wrapping_mul(668265263)) & 0xFFFF) as f64 * std::f64::consts::TAU / 65536.0;
+            [a.cos(), a.sin()]
+        }
+        let quintic = |f: f64| f * f * f * (f * (f * 6.0 - 15.0) + 10.0);
+        let lerp = |a: f64, b: f64, t: f64| a + (b - a) * t;
+        let cells = |q: f64, n: i32| {
+            let c0 = (q.floor() as i32).rem_euclid(n);
+            (c0, (c0 + 1) % n, q - q.floor())
+        };
+        let num = |s: &str| -> f64 { s.parse().unwrap_or_else(|_| panic!("{s}")) };
+        // PatternNoise2D(p.xz, n, offset)
+        let pattern2 = |x: f64, z: f64, a: &[String]| {
+            let n: i32 = a[1].parse().unwrap();
+            let s = n as f64 / 256.0;
+            let off = num(&a[2]);
+            let ((x0, x1, fx), (z0, z1, fz)) = (cells(x * s + off, n), cells(z * s + off, n));
+            let d = |cx: i32, cz: i32, ox: f64, oz: f64| {
+                let g = grad(cx, cz);
+                g[0] * (fx - ox) + g[1] * (fz - oz)
+            };
+            let v = lerp(lerp(d(x0, z0, 0.0, 0.0), d(x1, z0, 1.0, 0.0), quintic(fx)), lerp(d(x0, z1, 0.0, 1.0), d(x1, z1, 1.0, 1.0), quintic(fx)), quintic(fz));
+            (v * 0.72 + 0.5).clamp(0.0, 1.0)
+        };
+        // PatternNoise3D(p, n, y, offset), y = "p.y * s" or a constant
+        let pattern3 = |p: [f64; 3], a: &[String]| {
+            let n: i32 = a[1].parse().unwrap();
+            let s = n as f64 / 256.0;
+            let y = a[2].strip_prefix("p.y * ").map_or_else(|| num(&a[2]), |k| p[1] * num(k));
+            let off = num(&a[3]);
+            let ((x0, x1, fx), (z0, z1, fz)) = (cells(p[0] * s + off, n), cells(p[2] * s + off, n));
+            let (y0, fy) = ((y + off).floor() as i32, (y + off) - (y + off).floor());
+            let (ux, uy, uz) = (quintic(fx), quintic(fy), quintic(fz));
+            let row = |cy: i32, cz: i32| lerp(hash3(x0, cy, cz), hash3(x1, cy, cz), ux);
+            lerp(lerp(row(y0, z0), row(y0 + 1, z0), uy), lerp(row(y0, z1), row(y0 + 1, z1), uy), uz)
+        };
+        let cycle = std::f64::consts::TAU / 256.0;
+        let mut seed = 0x2545_F491u32;
+        let mut rnd = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            seed as f64 / u32::MAX as f64 * 2.0 - 1.0
+        };
+        for _ in 0..64 {
+            let p = [rnd() * 600.0, rnd() * 120.0, rnd() * 600.0];
+            // one shift each way on either axis, then several in a row (both axes)
+            for (sx, sz) in [(256.0, 0.0), (-256.0, 0.0), (0.0, 256.0), (0.0, -256.0), (512.0, -768.0), (-1280.0, 1024.0)] {
+                let q = [p[0] + sx, p[1], p[2] + sz];
+                for a in &noise2 {
+                    let (here, there) = (pattern2(p[0], p[2], a), pattern2(q[0], q[2], a));
+                    assert!((here - there).abs() < 1e-5, "PatternNoise2D{a:?} {p:?} + ({sx}, {sz}): {here} vs {there}");
+                }
+                for a in &noise3 {
+                    let (here, there) = (pattern3(p, a), pattern3(q, a));
+                    assert!((here - there).abs() < 1e-5, "PatternNoise3D{a:?} {p:?} + ({sx}, {sz}): {here} vs {there}");
+                }
+                for k in &sines {
+                    let wave = |x: f64, z: f64| ((k[0] * x + k[1] * z) * cycle + 1.3).sin();
+                    assert!((wave(p[0], p[2]) - wave(q[0], q[2])).abs() < 1e-5, "{k:?}");
+                }
+            }
+        }
+    }
 }
