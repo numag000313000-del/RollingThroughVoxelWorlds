@@ -73,6 +73,50 @@ pub fn fov_for_speed(speed: f32) -> f32 {
     }
 }
 
+// First-person view (exp/fpv-elytra, F once all the Shards are in)
+/// The eye over the ball's centre (lower where the near plane would reach geometry: the ball
+/// itself is not drawn in first person)
+pub const FPV_EYE_HEIGHT: f32 = 0.25;
+const FPV_EYE_CLEARANCE: f32 = NEAR_CLIP + 0.05;
+const FPV_PITCH_LIMIT_DEG: f32 = 85.0;
+/// FOV: DEFAULT_FOV up to SPEED_THRESHOLD, then saturating toward FPV_FOV_MAX (79 deg at
+/// 60 m/s, 92 at 100, 105 at 220)
+pub const FPV_FOV_MAX: f32 = 108.0;
+const FPV_FOV_SCALE: f32 = 70.0;
+/// Bank of a coordinated turn (atan(speed x yaw rate / g)), clamped here, eased in / out
+pub const BANK_MAX_DEG: f32 = 28.0;
+const BANK_SMOOTH_S: f32 = 0.2;
+/// The yaw rate (deg / s) behind the bank, filtered (raw mouse deltas come in bursts)
+const YAW_RATE_SMOOTH_S: f32 = 0.1;
+const G: f32 = 9.81;
+
+/// First-person FOV for a speed: no wider than FPV_FOV_MAX at any speed
+pub fn fpv_fov_for_speed(speed: f32) -> f32 {
+    if speed <= SPEED_THRESHOLD {
+        DEFAULT_FOV
+    } else {
+        DEFAULT_FOV + (FPV_FOV_MAX - DEFAULT_FOV) * (1.0 - (-(speed - SPEED_THRESHOLD) / FPV_FOV_SCALE).exp())
+    }
+}
+
+/// Bank (deg, + = right side down) of a coordinated turn at `yaw_rate` (deg / s, + = right)
+/// and `speed` (m/s), clamped to BANK_MAX_DEG
+pub fn bank_for_turn(speed: f32, yaw_rate: f32) -> f32 {
+    (speed * yaw_rate.to_radians() / G).atan().to_degrees().clamp(-BANK_MAX_DEG, BANK_MAX_DEG)
+}
+
+/// The first-person eye for the ball centre `ball`: FPV_EYE_HEIGHT up, or lower (down to the
+/// centre) where that has less than the near plane's clearance (a low ceiling)
+pub fn fpv_eye(field: &Field, ball: Vec3) -> Vec3 {
+    for h in [FPV_EYE_HEIGHT, FPV_EYE_HEIGHT * 0.5] {
+        let eye = ball + Vec3::new(0.0, h, 0.0);
+        if field.metric_sdf(eye) >= FPV_EYE_CLEARANCE {
+            return eye;
+        }
+    }
+    ball
+}
+
 /// Extra orbit distance for a speed (log curve, 0 .. SPEED_EXTRA_RADIUS).
 fn extra_radius_for_speed(speed: f32) -> f32 {
     let s = (speed - SPEED_EXTRA_FROM).max(0.0);
@@ -288,6 +332,10 @@ pub struct OrbitCamera {
     pub obstructed: bool,
     /// true when the camera was lifted above the floor (look-up case)
     pub floor_lifted: bool,
+    /// First person: the bank (deg, + = right side down; 0 in the orbit view)
+    pub roll_deg: f32,
+    /// First person: the filtered yaw rate (deg / s) the bank follows
+    yaw_rate: f32,
 }
 
 impl OrbitCamera {
@@ -308,6 +356,8 @@ impl OrbitCamera {
             forward: Vec3::new(0.0, 0.0, 1.0),
             obstructed: false,
             floor_lifted: false,
+            roll_deg: 0.0,
+            yaw_rate: 0.0,
         };
         c.pos = pivot + c.orbit_dir() * ORBIT_RADIUS;
         c.forward = (pivot - c.pos).normalize();
@@ -489,8 +539,57 @@ impl OrbitCamera {
         };
     }
 
+    /// Switching between the orbit and the first-person view: no bank either way; back in the
+    /// orbit, the pivot and the arm snap to the ball (the view direction carries over)
+    pub fn set_fpv(&mut self, on: bool, ball: Vec3) {
+        self.roll_deg = 0.0;
+        self.yaw_rate = 0.0;
+        if !on {
+            self.reset(ball);
+        }
+    }
+
+    /// One first-person frame: the eye at the ball (`fpv_eye`), the view along yaw / pitch
+    /// (the ball's spin never reaches it), the FOV by `speed`, the bank by the turn while
+    /// `flying` (level otherwise, eased back to 0). `dt` 0 (paused): the mouse still looks
+    /// round, nothing eases.
+    pub fn update_fpv(&mut self, input: &FrameInput, ball: Vec3, speed: f32, flying: bool, field: &Field, dt: f32) {
+        let yaw_before = self.yaw_deg;
+        if input.look_active {
+            self.yaw_deg += input.mouse_dx as f32 * self.sensitivity;
+            self.pitch_deg += input.mouse_dy as f32 * self.sensitivity;
+            self.yaw_deg = (self.yaw_deg + 180.0).rem_euclid(360.0) - 180.0;
+        }
+        self.pitch_deg = self.pitch_deg.clamp(-FPV_PITCH_LIMIT_DEG, FPV_PITCH_LIMIT_DEG);
+        if dt > 0.0 {
+            let turned = (self.yaw_deg - yaw_before + 180.0).rem_euclid(360.0) - 180.0;
+            self.yaw_rate += (turned / dt - self.yaw_rate) * exp_blend(dt, YAW_RATE_SMOOTH_S);
+            let target = if flying { bank_for_turn(speed, self.yaw_rate) } else { 0.0 };
+            self.roll_deg += (target - self.roll_deg) * exp_blend(dt, BANK_SMOOTH_S);
+            self.fov_deg += (fpv_fov_for_speed(speed) - self.fov_deg) * (dt * FOV_SMOOTH_SPEED).min(1.0);
+        }
+        self.pos = fpv_eye(field, ball);
+        self.forward = -self.orbit_dir();
+        // (the orbit's pivot follows, for the switch back)
+        self.pivot = ball + Vec3::new(0.0, PIVOT_HEIGHT, 0.0);
+        self.obstructed = false;
+        self.floor_lifted = false;
+    }
+
+    /// The view's up vector: world up, turned about the view direction by the bank
+    pub fn up(&self) -> Vec3 {
+        let r = Vec3::UP.cross(self.forward);
+        if self.roll_deg.abs() < 1e-4 || r.length() < 1e-4 {
+            return Vec3::UP;
+        }
+        let right = r.normalize();
+        let up = self.forward.cross(right);
+        let (s, c) = self.roll_deg.to_radians().sin_cos();
+        up * c + right * s
+    }
+
     pub fn view(&self) -> Mat4 {
-        Mat4::look_to_lh(self.pos, self.forward, Vec3::UP)
+        Mat4::look_to_lh(self.pos, self.forward, self.up())
     }
 }
 
@@ -930,5 +1029,71 @@ mod tests {
         eprintln!("height jitter vs 0.3 s mean over {frames} frames: ball {:.1} mm, pivot {:.1} mm", b * 1000.0, p * 1000.0);
         assert!(frames > 300 && b > 0.01, "the ball did not roll the stairs ({frames} frames, {b} m)");
         assert!(p < b * 0.6, "pivot {p} vs ball {b}");
+    }
+
+    // ---- exp/fpv-elytra: the first-person view ----
+
+    /// FOV: 60 up to 25 m/s, wider with speed, never past FPV_FOV_MAX (104..108 at 220 m/s)
+    #[test]
+    fn fpv_fov_grows_with_speed_but_stays_capped() {
+        assert_eq!(fpv_fov_for_speed(0.0), DEFAULT_FOV);
+        assert_eq!(fpv_fov_for_speed(SPEED_THRESHOLD), DEFAULT_FOV);
+        let (f60, f120, f220) = (fpv_fov_for_speed(60.0), fpv_fov_for_speed(120.0), fpv_fov_for_speed(220.0));
+        eprintln!("FPV FOV: 60 m/s {f60:.1}, 120 m/s {f120:.1}, 220 m/s {f220:.1}");
+        assert!(f60 > 70.0 && f120 > f60 + 10.0 && f220 > f120 + 5.0, "{f60} {f120} {f220}");
+        assert!((104.0..=FPV_FOV_MAX).contains(&f220), "220 m/s: {f220}");
+        assert!(fpv_fov_for_speed(1e6) <= FPV_FOV_MAX);
+    }
+
+    /// The bank: a right turn in flight leans the view right (clamped to BANK_MAX_DEG), eases
+    /// back to level when the mouse stops, and never happens on the ground; the eye sits above
+    /// the ball centre and the pitch stops at the limit
+    #[test]
+    fn fpv_bank_follows_the_turn_in_flight_only() {
+        assert!((bank_for_turn(220.0, 90.0) - BANK_MAX_DEG).abs() < 1e-4);
+        assert!((bank_for_turn(220.0, -90.0) + BANK_MAX_DEG).abs() < 1e-4);
+        assert!(bank_for_turn(0.0, 90.0).abs() < 1e-4 && bank_for_turn(220.0, 0.0).abs() < 1e-4);
+        assert!(bank_for_turn(40.0, 5.0) > 0.0 && bank_for_turn(40.0, 5.0) < BANK_MAX_DEG);
+
+        let field = Field { terrain: TerrainType::MengerCathedral, iterations: 4, voxel_size: 0.25 };
+        let ball = Vec3::new(0.0, 60.0, 0.0); // open air above the Menger roofs
+        let dt = 1.0 / 60.0;
+        let mut cam = OrbitCamera::new(ball);
+        cam.set_fpv(true, ball);
+        // 1 s turning right at 90 deg/s (10 counts a frame), 220 m/s
+        for _ in 0..60 {
+            cam.update_fpv(&input_mouse(10, 0), ball, 220.0, true, &field, dt);
+        }
+        assert!((cam.roll_deg - BANK_MAX_DEG).abs() < 0.5, "bank {}", cam.roll_deg);
+        let right = Vec3::UP.cross(cam.forward).normalize();
+        let up = cam.up();
+        assert!((up.dot(right) - cam.roll_deg.to_radians().sin()).abs() < 1e-3 && up.dot(right) > 0.45, "up {up:?} should lean right");
+        assert!((up.length() - 1.0).abs() < 1e-4 && up.dot(cam.forward).abs() < 1e-4);
+        // turning left banks the other way (1.5 s: a 56 deg swing)
+        for _ in 0..90 {
+            cam.update_fpv(&input_mouse(-10, 0), ball, 220.0, true, &field, dt);
+        }
+        assert!((cam.roll_deg + BANK_MAX_DEG).abs() < 0.5, "left bank {}", cam.roll_deg);
+        // the mouse stops: level again
+        for _ in 0..120 {
+            cam.update_fpv(&input_none(), ball, 220.0, true, &field, dt);
+        }
+        assert!(cam.roll_deg.abs() < 0.5, "unbanked {}", cam.roll_deg);
+        // turning on the ground: no bank
+        for _ in 0..60 {
+            cam.update_fpv(&input_mouse(10, 0), ball, 60.0, false, &field, dt);
+        }
+        let right = Vec3::UP.cross(cam.forward).normalize();
+        assert!(cam.roll_deg.abs() < 0.05 && cam.up().dot(right).abs() < 1e-3, "ground roll {}", cam.roll_deg);
+        // FOV eased to the 60 m/s value, the eye above the ball centre, the pitch limited
+        assert!((cam.fov_deg - fpv_fov_for_speed(60.0)).abs() < 0.5, "fov {}", cam.fov_deg);
+        assert!((cam.pos - (ball + Vec3::new(0.0, FPV_EYE_HEIGHT, 0.0))).length() < 1e-4, "eye {:?}", cam.pos);
+        cam.update_fpv(&input_mouse(0, 100_000), ball, 0.0, false, &field, dt);
+        assert_eq!(cam.pitch_deg, FPV_PITCH_LIMIT_DEG);
+        assert!(cam.forward.y < -0.99, "looking down {:?}", cam.forward);
+        // a mid-flight switch back to the orbit levels the view
+        cam.roll_deg = 20.0;
+        cam.set_fpv(false, ball);
+        assert_eq!(cam.roll_deg, 0.0);
     }
 }

@@ -841,7 +841,9 @@ impl AudioSynth {
         let p = self.params;
         let rate = SAMPLE_RATE / block as f32;
         let block_dt = block as f32 / SAMPLE_RATE;
-        self.speed_s += (snap.speed.max(0.0) - self.speed_s) * smooth_k(0.08, rate);
+        // (NaN -> 0; capped at the stress tests' 1000 m/s, far above the 220 m/s flight)
+        let speed = if snap.speed.is_nan() { 0.0 } else { snap.speed.clamp(0.0, 1000.0) };
+        self.speed_s += (speed - self.speed_s) * smooth_k(0.08, rate);
         let grounded = if snap.grounded { 1.0 } else { 0.0 };
         self.grounded_s += (grounded - self.grounded_s) * smooth_k(0.06, rate);
         self.charge_s += (snap.charge.clamp(0.0, 1.0) - self.charge_s) * smooth_k(0.05, rate);
@@ -1460,5 +1462,31 @@ mod tests {
         st.charge = 1.0;
         let out = render(&mut s, &st, 2.0);
         assert!(rms(&out[out.len() - 9_600..]) < 1e-3, "all parts muted but still audible");
+    }
+
+    /// exp/fpv-elytra: a glide at 220 m/s (no ground contact) in every world stays finite, in
+    /// range and steady (no pumping between 0.25 s windows); nonsense speeds stay safe too
+    #[test]
+    fn top_flight_speed_is_safe() {
+        for world in 0..3u32 {
+            let mut s = AudioSynth::new();
+            let mut st = snap(world, 1.0);
+            st.grounded = false;
+            st.speed = 60.0;
+            assert_clean(&render(&mut s, &st, 0.5), "60 m/s glide");
+            st.speed = 220.0;
+            let out = render(&mut s, &st, 3.0);
+            assert_clean(&out, &format!("world {world}, 220 m/s"));
+            let win = (0.25 * SAMPLE_RATE) as usize;
+            let rms_w: Vec<f32> = out[out.len() / 3..].chunks(win).filter(|c| c.len() == win).map(rms).collect();
+            let mean = rms_w.iter().sum::<f32>() / rms_w.len() as f32;
+            let (lo, hi) = rms_w.iter().fold((f32::MAX, 0.0f32), |(l, h), &r| (l.min(r), h.max(r)));
+            eprintln!("world {world} at 220 m/s: rms {mean:.4} ({lo:.4} .. {hi:.4})");
+            assert!(mean > 1e-4 && hi < mean * 2.0 && lo > mean * 0.5, "world {world}: {rms_w:?}");
+            for speed in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 1e9] {
+                st.speed = speed;
+                assert_clean(&render(&mut s, &st, 0.2), &format!("speed {speed}"));
+            }
+        }
     }
 }
