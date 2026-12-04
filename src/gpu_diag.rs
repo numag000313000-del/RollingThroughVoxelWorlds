@@ -46,6 +46,8 @@ struct SlotReadback {
     /// That frame's auto-exposure state
     exposure: ID3D12Resource,
     exposure_copied: bool,
+    /// Its number (frames started before it: see `frames_started`)
+    frame: u64,
 }
 
 pub struct GpuDiag {
@@ -54,6 +56,11 @@ pub struct GpuDiag {
     slots: Vec<SlotReadback>,
     /// Next timestamp index within the current slot
     stamp_index: u32,
+    /// Frames started so far (the number the next frame gets)
+    frames_started: u64,
+    /// The number of the frame whose timestamps the last `collect` took (None: it took none,
+    /// e.g. the slot's last use was a bake): --bench-log matches its rows by it
+    pub collected_frame: Option<u64>,
     /// GPU time of the most recently completed frame (all passes + copy), in ms
     pub gpu_ms: f32,
     /// That frame's GPU time per dispatch in recording order, then the final copy/present
@@ -90,6 +97,7 @@ impl GpuDiag {
                     layout: PassLayout::default(),
                     exposure: readback(256)?,
                     exposure_copied: false,
+                    frame: 0,
                 })
             })
             .collect::<Result<Vec<_>>>()?;
@@ -98,6 +106,8 @@ impl GpuDiag {
             freq: unsafe { queue.GetTimestampFrequency()? },
             slots,
             stamp_index: 0,
+            frames_started: 0,
+            collected_frame: None,
             gpu_ms: 0.0,
             pass_ms: [0.0; MAX_PASS_TIMES],
             pass_count: 0,
@@ -121,6 +131,7 @@ impl GpuDiag {
     pub fn collect(&mut self, slot: usize) {
         let s = &self.slots[slot];
         let n = s.stamp_count as usize;
+        self.collected_frame = None;
         if n >= 2 && self.freq > 0 {
             let mut ptr = std::ptr::null_mut();
             unsafe {
@@ -133,6 +144,7 @@ impl GpuDiag {
                         }
                         self.pass_count = n - 1;
                         self.layout = (s.layout.segments() == n - 1).then_some(s.layout);
+                        self.collected_frame = Some(s.frame);
                     }
                     s.stamps.Unmap(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }));
                 }
@@ -158,6 +170,13 @@ impl GpuDiag {
     pub fn frame_start(&mut self, cl: &ID3D12GraphicsCommandList, slot: usize) {
         unsafe { cl.EndQuery(&self.query_heap, D3D12_QUERY_TYPE_TIMESTAMP, Self::query(slot, 0)) };
         self.stamp_index = 1;
+        self.slots[slot].frame = self.frames_started;
+        self.frames_started += 1;
+    }
+
+    /// Frames started so far: the frame being (or last) recorded is number `frames_started() - 1`
+    pub fn frames_started(&self) -> u64 {
+        self.frames_started
     }
 
     /// Timestamp after a pass (the last one is kept for the end of the frame)

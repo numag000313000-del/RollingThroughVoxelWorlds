@@ -446,7 +446,8 @@ fn build_hud(ws: &WorldState, progress: &Progress, player: &Player, w: u32, h: u
 }
 
 fn run() -> Result<()> {
-    // Optional args: "WxH" client size, "novsync" (start with VSync off; V toggles it)
+    // Optional args: "WxH" client size, "novsync" (start with VSync off; V toggles it);
+    // development builds also the --bench-* options of src/dev.rs (after these two)
     let (init_w, init_h) = std::env::args()
         .nth(1)
         .and_then(|a| {
@@ -516,6 +517,24 @@ fn run() -> Result<()> {
     let mut clock = FixedClock::new();
     let mut camera = OrbitCamera::new(player.body.pos);
     let mut contacts: Vec<Contact> = Vec::with_capacity(64);
+    // development builds: a --bench-scene run (src/dev.rs) - its world, the ball and the camera
+    // fixed there, the sound muted, borderless fullscreen (the monitor's size)
+    #[cfg(dev_tools)]
+    let mut bench = dev::Bench::from_args()?;
+    #[cfg(dev_tools)]
+    if let Some(b) = &mut bench {
+        if ws.index != b.world() {
+            ws = WorldState::load(b.world(), VOXEL_SIZE);
+            progress.restore(&mut ws);
+            irr_sched = bake_world_volumes(&mut renderer, &pipes, &ws)?;
+            dev.world_loaded();
+        }
+        b.setup(&ws, &mut player, &mut camera, &mut probe);
+        if !audio.is_muted() {
+            audio.toggle_mute();
+        }
+        window_mode.toggle(hwnd);
+    }
 
     let mut minimized = false;
     let mut reset_history = true;
@@ -562,11 +581,19 @@ fn run() -> Result<()> {
         let dt = (now - last).as_secs_f32().min(0.1);
         last = now;
         let time = start.elapsed().as_secs_f32();
+        // development builds: a benchmark run's fixed step and clock (the wall-clock time kept
+        // for its log), and no input but Esc
+        #[cfg(dev_tools)]
+        let wall_dt = dt;
+        #[cfg(dev_tools)]
+        let (dt, time) = bench.as_mut().map_or((dt, time), |b| b.clock());
 
         let frame_input = input::take_frame_input();
         if frame_input.pressed(VK_ESCAPE) {
             break 'main;
         }
+        #[cfg(dev_tools)]
+        let frame_input = if bench.is_some() { dev::no_input() } else { frame_input };
         // Borderless fullscreen toggle: F11 or Alt+Enter
         if frame_input.pressed(VK_F11) || (frame_input.pressed(VK_RETURN) && frame_input.down(VK_MENU)) {
             renderer.wait_idle()?;
@@ -600,6 +627,11 @@ fn run() -> Result<()> {
         // T: the next time of day, once all the Shards are in (development builds: always)
         if frame_input.pressed(b'T' as usize) {
             progress.cycle_time(&mut ws, cfg!(dev_tools));
+        }
+        // (development builds: a benchmark run's scheduled steps)
+        #[cfg(dev_tools)]
+        if bench.as_ref().is_some_and(|b| b.time_step_due()) {
+            progress.cycle_time(&mut ws, true);
         }
         // development builds: K collects every Shard (the first person unlocked at once)
         #[cfg(dev_tools)]
@@ -638,7 +670,12 @@ fn run() -> Result<()> {
         let sim_dt = if dev.paused { 0.0 } else { dt };
         #[cfg(not(dev_tools))]
         let sim_dt = dt;
-        for _ in 0..clock.advance(sim_dt) {
+        // (development builds: no steps in a benchmark run - the ball stays on its spot)
+        #[cfg(dev_tools)]
+        let step_dt = if bench.is_some() { 0.0 } else { sim_dt };
+        #[cfg(not(dev_tools))]
+        let step_dt = sim_dt;
+        for _ in 0..clock.advance(step_dt) {
             let vel_before = player.body.vel;
             if player.fixed_step(camera.forward, &ws.field, &mut contacts) {
                 player.respawn(ws.spawn); // fell out of the world
@@ -726,6 +763,11 @@ fn run() -> Result<()> {
             camera.update_fpv(&frame_input, ball_pos, visual_speed, player.flight.active, &ws.field, sim_dt);
         } else {
             camera.update(&frame_input, ball_pos, visual_speed, player.effectively_grounded, &ws.field, sim_dt);
+        }
+        // (development builds: a benchmark run's fixed camera)
+        #[cfg(dev_tools)]
+        if let Some(b) = &bench {
+            b.place_camera(&mut camera);
         }
         speed_fx += (speed_fx_for(visual_speed) - speed_fx) * (1.0 - (-dt / SPEED_FX_SMOOTH_S).exp());
 
@@ -831,9 +873,19 @@ fn run() -> Result<()> {
         // cross-fade toward it while the sky changes
         let (irr_chunk, irr_display) = irr_sched.next(ws.phase, sim_dt);
         params.irr_params[0] = irr_display.blend;
+        // (development builds: a benchmark run's --bench-irr-blend=off A/B)
+        #[cfg(dev_tools)]
+        if let Some(b) = &bench {
+            params.irr_params[0] = b.irr_blend(irr_display.blend);
+        }
         let irr_params = irr_chunk.map(|c| irr_build_params(&ws, c.phase));
         let hud_text = build_hud(&ws, &progress, &player, renderer.out_w, renderer.out_h, audio.is_muted());
 
+        // (development builds: a benchmark run's PIX capture of this frame)
+        #[cfg(dev_tools)]
+        if let Some(b) = &mut bench {
+            b.before_frame();
+        }
         renderer.begin_frame(&params, hud_text.words())?;
         record_passes(
             &mut renderer,
@@ -857,6 +909,23 @@ fn run() -> Result<()> {
         // development builds: statistics and the diagnostic title
         #[cfg(dev_tools)]
         dev.frame_done(hwnd, dt, &renderer, &ws, &player, &camera, &probe, audio.device_ok, params.dyn_light_count, shaft_shown, water_shown);
+        // development builds: the benchmark run's log row, and its end
+        #[cfg(dev_tools)]
+        if let Some(b) = &mut bench {
+            let state = dev::BenchFrame {
+                phase: ws.phase,
+                tod: ws.tod_progress(),
+                irr_blend: params.irr_params[0],
+                irr_chunk,
+                shaft_gate: shaft_shown,
+                water_gate: water_shown,
+                sun: [params.sun_dir[0], params.sun_dir[1], params.sun_dir[2]],
+                wall_dt,
+            };
+            if b.frame_done(&renderer, state)? {
+                break 'main;
+            }
+        }
     }
 
     #[cfg(debug_assertions)]
