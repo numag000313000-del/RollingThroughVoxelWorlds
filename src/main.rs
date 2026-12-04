@@ -12,6 +12,7 @@ mod dynlights;
 #[cfg(dev_tools)]
 mod dev;
 mod dxil;
+mod flight;
 #[cfg(dev_tools)]
 mod gpu_diag;
 mod hud;
@@ -65,7 +66,7 @@ use hud::{Align, HudText};
 use sdf::Contact;
 use irradiance::IrrScheduler;
 use synth::AudioEvent;
-use world::{WorldState, SHARDS_PER_WORLD, TIME_PHASES};
+use world::{Progress, WorldState, SHARDS_PER_WORLD, TIME_PHASES};
 
 /// The window title (fixed in the release exe; development builds show diagnostics there)
 const WINDOW_TITLE: PCWSTR = w!("Rolling Through Voxel Worlds");
@@ -371,7 +372,7 @@ fn record_passes(
 }
 /// HUD layout (Unity: counter top-right at (-36, -28) of a 1920x1080 reference canvas,
 /// toast at 86 % height, PlayerController power text at the bottom).
-fn build_hud(ws: &WorldState, player: &Player, w: u32, h: u32, muted: bool) -> HudText {
+fn build_hud(ws: &WorldState, progress: &Progress, player: &Player, w: u32, h: u32, muted: bool) -> HudText {
     let mut t = HudText::new(w, h);
     let s = t.scale as i32;
     let margin_x = 18 * s;
@@ -379,11 +380,13 @@ fn build_hud(ws: &WorldState, player: &Player, w: u32, h: u32, muted: bool) -> H
     let lh = t.line_height();
     let white = [255, 255, 255];
 
-    // Top-right: shard counter + time of day
+    // Top-right: shard counter (this world, all worlds of the session) + time of day
     let counter = format!(
-        "SHARDS {} / {}  |  {}{}",
+        "SHARDS {} / {}  ALL {} / {}  |  {}{}",
         ws.collected,
         SHARDS_PER_WORLD,
+        progress.total(),
+        progress.capacity(),
         ws.phase_name(),
         if muted { "  [MUTE]" } else { "" }
     );
@@ -399,6 +402,17 @@ fn build_hud(ws: &WorldState, player: &Player, w: u32, h: u32, muted: bool) -> H
         [225, 232, 240],
         0.85,
     );
+    // once all the Shards are in: the first person and the time of day (and the flight
+    // controls on a line of their own in the first person)
+    if progress.fpv_unlocked {
+        let gold = [255, 236, 190];
+        let hint = if player.fpv { "F:FPV OFF  T:TIME" } else { "F:FPV  T:TIME" };
+        t.add(hint, margin_x, margin_y + 2 * lh, Align::Left, gold, 0.85);
+        if player.fpv {
+            let flight = "SPACE(AIR):GLIDE  LMB:BOOST (HOLD:ENERGY)  RMB:BRAKE";
+            t.add(flight, margin_x, margin_y + 3 * lh, Align::Left, gold, 0.85);
+        }
+    }
 
     // Top-centre toast (only after a pickup)
     if let Some(toast) = &ws.toast {
@@ -408,7 +422,14 @@ fn build_hud(ws: &WorldState, player: &Player, w: u32, h: u32, muted: bool) -> H
     }
 
     // Bottom-centre: PlayerController power text (2 lines)
-    let state = format!("[{}] {}", if player.effectively_grounded { "GND" } else { "AIR" }, player.status);
+    let mode = if player.flight.active {
+        "FLY"
+    } else if player.effectively_grounded {
+        "GND"
+    } else {
+        "AIR"
+    };
+    let state = format!("[{mode}] {}", player.status);
     let stats = format!(
         "Energy: {:.0}/{:.0}  Charge: {:.0}/{:.0}  Speed: {:.1} (Max: {:.1})",
         player.energy,
@@ -416,7 +437,7 @@ fn build_hud(ws: &WorldState, player: &Player, w: u32, h: u32, muted: bool) -> H
         player.stored_power,
         MAX_STORED_POWER,
         player.speed(),
-        player.current_max_speed
+        player.shown_max_speed()
     );
     let bottom = h as i32 - margin_y - 8 * s;
     t.add(&state, w as i32 / 2, bottom - lh, Align::Center, white, 1.0);
@@ -488,6 +509,8 @@ fn run() -> Result<()> {
     let mut window_mode = WindowMode::default();
 
     let mut ws = WorldState::load(0, VOXEL_SIZE);
+    // the Shards of this session in every world (and the first-person unlock)
+    let mut progress = Progress::default();
     let mut irr_sched = bake_world_volumes(&mut renderer, &pipes, &ws)?;
     let mut player = Player::new(ws.spawn);
     let mut clock = FixedClock::new();
@@ -553,6 +576,7 @@ fn run() -> Result<()> {
         for (vk, idx) in [(b'1', 0usize), (b'2', 1), (b'3', 2)] {
             if frame_input.pressed(vk as usize) && ws.index != idx {
                 ws = WorldState::load(idx, VOXEL_SIZE);
+                progress.restore(&mut ws);
                 irr_sched = bake_world_volumes(&mut renderer, &pipes, &ws)?;
                 audio.trigger(AudioEvent::WorldSwitch, idx as f32);
                 player.respawn(ws.spawn);
@@ -566,6 +590,22 @@ fn run() -> Result<()> {
         if frame_input.pressed(b'M' as usize) {
             audio.toggle_mute();
         }
+        // First person (once all the Shards of all the worlds are in)
+        if frame_input.pressed(b'F' as usize) && progress.fpv_unlocked {
+            let on = !player.fpv;
+            player.set_fpv(on);
+            camera.set_fpv(on, player.body.pos);
+            reset_history = true;
+        }
+        // T: the next time of day, once all the Shards are in (development builds: always)
+        if frame_input.pressed(b'T' as usize) {
+            progress.cycle_time(&mut ws, cfg!(dev_tools));
+        }
+        // development builds: K collects every Shard (the first person unlocked at once)
+        #[cfg(dev_tools)]
+        if frame_input.pressed(b'K' as usize) {
+            progress.collect_all(&mut ws);
+        }
         if frame_input.pressed(b'R' as usize) {
             player.respawn(ws.spawn);
             camera.reset(ws.spawn);
@@ -576,7 +616,8 @@ fn run() -> Result<()> {
         if frame_input.pressed(b'V' as usize) {
             vsync = !vsync;
         }
-        // Development builds: N / J / L / G / U / T / F7 / F8 (src/dev.rs)
+        // Development builds: N / J / L / G / U / Y / B / H / F7 / F8 (src/dev.rs; T and K
+        // are above)
         #[cfg(dev_tools)]
         {
             if dev.keys(&frame_input, &mut ws, &mut player, &mut camera, &mut probe) {
@@ -587,6 +628,7 @@ fn run() -> Result<()> {
         // PlayerController.Update(): sample input; FixedUpdate runs on the fixed clock
         player.set_input(ControlInput {
             move_held: frame_input.down(VK_LBUTTON),
+            move_pressed: frame_input.pressed(VK_LBUTTON),
             charge_held: frame_input.down(VK_RBUTTON),
             release_boost: frame_input.released(VK_RBUTTON),
             jump: frame_input.pressed(VK_SPACE),
@@ -639,6 +681,7 @@ fn run() -> Result<()> {
 
         // Shards: animation, pickup (LightShardManager.Update / CollectShard), time-of-day blend
         if ws.update(player.body.pos, sim_dt) > 0 {
+            progress.record(&mut ws);
             player.refill_energy();
             audio.trigger(AudioEvent::Shard, ws.collected as f32);
         }
@@ -651,6 +694,12 @@ fn run() -> Result<()> {
         if let Some(charge) = ev.dash {
             audio.trigger(AudioEvent::Dash, charge);
         }
+        // the flight: a sound per LMB press, the boost's loop while it burns Energy (not
+        // while the simulation is frozen)
+        if ev.flight_tap {
+            audio.trigger(AudioEvent::FlightTap, 1.0);
+        }
+        audio.set_flight_boost(player.flight.boosting && sim_dt > 0.0);
         probe.update(&ws.field, player.body.pos, dt);
         // (the state before the impact: a landing in the water reads it with the event)
         audio.set_state(&AudioState {
@@ -673,7 +722,11 @@ fn run() -> Result<()> {
         let ball_rot: Quat = player.render_rot(alpha);
         let visual_speed = player.speed();
         camera.aspect = renderer.out_w as f32 / renderer.out_h.max(1) as f32;
-        camera.update(&frame_input, ball_pos, visual_speed, player.effectively_grounded, &ws.field, sim_dt);
+        if player.fpv {
+            camera.update_fpv(&frame_input, ball_pos, visual_speed, player.flight.active, &ws.field, sim_dt);
+        } else {
+            camera.update(&frame_input, ball_pos, visual_speed, player.effectively_grounded, &ws.field, sim_dt);
+        }
         speed_fx += (speed_fx_for(visual_speed) - speed_fx) * (1.0 - (-dt / SPEED_FX_SMOOTH_S).exp());
 
         let aspect = renderer.out_w as f32 / renderer.out_h as f32;
@@ -695,12 +748,14 @@ fn run() -> Result<()> {
             frame_index,
             reset_history: reset_history as i32,
             time_sec: time,
-            player_pos_radius: ball_pos.to4(player.body.radius),
+            // (first person: radius 0 - no ball, no ball shadow, no reflection of it)
+            player_pos_radius: ball_pos.to4(if player.fpv { 0.0 } else { player.body.radius }),
             player_state: [
                 player.charge_ratio(),
-                (player.speed() / player.current_max_speed).min(1.0),
-                // z: 0 hides the ball (camera so close the near plane would cut into it)
-                if camera.ball_visible(ball_pos) { 1.0 } else { 0.0 },
+                (player.speed() / player.shown_max_speed()).min(1.0),
+                // z: 0 hides the ball (first person, or the camera so close the near plane
+                // would cut into it)
+                if !player.fpv && camera.ball_visible(ball_pos) { 1.0 } else { 0.0 },
                 player.energy / MAX_ENERGY,
             ],
             player_rot_quat: ball_rot.to4(),
@@ -777,7 +832,7 @@ fn run() -> Result<()> {
         let (irr_chunk, irr_display) = irr_sched.next(ws.phase, sim_dt);
         params.irr_params[0] = irr_display.blend;
         let irr_params = irr_chunk.map(|c| irr_build_params(&ws, c.phase));
-        let hud_text = build_hud(&ws, &player, renderer.out_w, renderer.out_h, audio.is_muted());
+        let hud_text = build_hud(&ws, &progress, &player, renderer.out_w, renderer.out_h, audio.is_muted());
 
         renderer.begin_frame(&params, hud_text.words())?;
         record_passes(

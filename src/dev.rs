@@ -14,7 +14,9 @@
 //!  H   the water on World 1's lowest floor (src/water.rs) on / off (with F7: the same frame
 //!      each way). The title shows "WT ON / OFF gate g" and the water pass's GPU time as "WT"
 //!  Y   drop onto World 1's lowest floor, into the water (an open spot near the ball)
-//!  T   step the time of day (smooth transition)
+//!  T   step the time of day (smooth transition; handled in main.rs with the release
+//!      build's T, which works there once all the Shards are in)
+//!  K   collect every Shard (unlocks the first person; main.rs)
 //!  F7  freeze the simulation (camera, ball, time of day) for A/B screenshots
 //!  F8  cycle the shader debug views (0 off, 1 AO, 2 voxel AO, 3 SDF AO, 4 shadow, 5 sun,
 //!      6 GI, 7 hybrid-shadow path: black = voxel DDA hit, red = SDF hand-off inside, cyan =
@@ -34,7 +36,7 @@ use crate::input::{self, FrameInput, VK_F7, VK_F8};
 use crate::math::Vec3;
 use crate::player::{Player, MAX_ENERGY, MAX_STORED_POWER};
 use crate::sdf::TerrainType;
-use crate::world::{WorldState, TIME_PHASES};
+use crate::world::WorldState;
 
 /// Number of F8 debug views (0 = off)
 const DEBUG_VIEWS: u32 = 11;
@@ -167,9 +169,6 @@ impl Dev {
                 teleport(target, player, camera, probe);
                 moved = true;
             }
-        }
-        if input.pressed(b'T' as usize) {
-            ws.set_phase((ws.phase + 1) % TIME_PHASES.len());
         }
         if input.pressed(b'L' as usize) {
             self.lights_off = !self.lights_off;

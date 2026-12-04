@@ -1,6 +1,7 @@
 //! Port of Unity `PlayerController` (FixedUpdate logic), driving `physics::SphereBody`.
 //! Constants are the values serialized in Main.unity (they override the script defaults).
 
+use crate::flight::{Flight, FlightInput};
 use crate::math::{Quat, Vec3};
 use crate::physics::{SphereBody, FIXED_DT};
 use crate::sdf::{Contact, Field};
@@ -51,6 +52,14 @@ const COAST_STOP_MIN_NORMAL_Y: f32 = 0.985;
 /// coasting resistance on top would park the ball on slopes it should roll down
 const COAST_SLOPE_FADE_NORMAL_Y: f32 = 0.94;
 // エネルギー
+// First person on the ground with LMB and RMB up (looking round): the ball holds still,
+// slopes included - gravity's pull along the ground cancelled, the motion along it damped
+// hard and parked (spin too) once slow. LMB lets go at once; the third person never holds.
+const FPV_HOLD_RAMP_S: f32 = 0.12; // eased in after the release
+const FPV_HOLD_DAMPING: f32 = 3.5; // 1/s
+const FPV_HOLD_DECEL: f32 = 4.0; // m/s^2
+const FPV_HOLD_STOP_SPEED: f32 = 0.6; // m/s
+
 pub const MAX_ENERGY: f32 = 200.0;
 const IDLE_ENERGY_GAIN_RATE: f32 = 25.0;
 const GROUND_ENERGY_GAIN_RATE: f32 = 35.0;
@@ -75,6 +84,11 @@ const COYOTE_TIME: f32 = 0.15;
 // This port applies the brake explicitly instead (see `apply_brake`); the Rigidbody keeps
 // its default damping (0.01 / 0.01, physics.rs).
 
+/// First-person flight: a ground contact this floor-like (~53 deg) is a landing. (A face-on
+/// wall hit at 200+ m/s also touches the voxel edges beside the face: averaged, a ground
+/// normal of y ~0.46, which is no landing.)
+const LANDING_MIN_NORMAL_Y: f32 = 0.6;
+
 /// Below this the ball is considered out of the world and respawned.
 const FALL_OUT_Y: f32 = -200.0;
 
@@ -86,12 +100,16 @@ pub struct PlayerEvents {
     pub dash: Option<f32>,
     /// Largest contact approach speed (m/s)
     pub impact: f32,
+    /// LMB pressed in flight (the tap's sound; the boost's own plays on `flight.boosting`)
+    pub flight_tap: bool,
 }
 
 /// Per-frame input sampled by the main loop (Update); edges are latched until a fixed step.
 #[derive(Default, Clone, Copy)]
 pub struct ControlInput {
     pub move_held: bool,
+    /// LMB pressed this frame (first-person flight: the boost's tap)
+    pub move_pressed: bool,
     pub charge_held: bool,
     pub release_boost: bool,
     pub jump: bool,
@@ -123,6 +141,11 @@ pub struct Player {
     /// Teleported (respawn) since the last take_teleported: the water contact snaps to the new
     /// place instead of firing a splash
     teleported: bool,
+    /// First-person view (unlocked by all the Shards; F): Space in the air spreads the wings
+    pub fpv: bool,
+    /// The elytra flight (src/flight.rs)
+    pub flight: Flight,
+    move_pressed: bool,
 }
 
 impl Player {
@@ -150,7 +173,24 @@ impl Player {
             status: "READY",
             events: PlayerEvents::default(),
             teleported: true,
+            fpv: false,
+            flight: Flight::new(),
+            move_pressed: false,
         }
+    }
+
+    /// First person on / off (F, once unlocked): leaving it folds the wings - the ball falls
+    /// on as a plain ball in the air
+    pub fn set_fpv(&mut self, on: bool) {
+        self.fpv = on;
+        if !on {
+            self.flight.end();
+        }
+    }
+
+    /// The top speed the HUD shows: the flight's while the wings are out
+    pub fn shown_max_speed(&self) -> f32 {
+        if self.flight.active { self.flight.max_speed } else { self.current_max_speed }
     }
 
     /// Respawn: teleport and reset velocity, spin, charge and energy.
@@ -167,6 +207,8 @@ impl Player {
         self.no_input_time = 0.0;
         self.release_boost_requested = false;
         self.jump_requested = false;
+        self.move_pressed = false;
+        self.flight.end();
         self.body.take_ground_contacts();
         self.teleported = true;
     }
@@ -186,6 +228,9 @@ impl Player {
     pub fn set_input(&mut self, input: ControlInput) {
         self.move_held = input.move_held;
         self.charge_held = input.charge_held;
+        if input.move_pressed {
+            self.move_pressed = true;
+        }
         if input.release_boost {
             self.release_boost_requested = true;
         }
@@ -239,6 +284,41 @@ impl Player {
         self.prev_rot = self.body.rot;
 
         self.update_ground_state(field);
+
+        // First-person flight: a landing on the ground (not a wall or a ceiling) folds the
+        // wings and resets the flight's top speed; while they are out the flight replaces the
+        // rolling controls (LMB boost, RMB air brake; no Energy regen, no charge)
+        let landed = self.is_grounded && self.ground_normal.y >= LANDING_MIN_NORMAL_Y;
+        if self.flight.active && (landed || !self.fpv) {
+            self.flight.end();
+        }
+        if self.flight.active {
+            let input = FlightInput {
+                boost_pressed: std::mem::take(&mut self.move_pressed),
+                boost_held: self.move_held,
+                brake_held: self.charge_held,
+            };
+            self.jump_requested = false;
+            self.release_boost_requested = false;
+            self.body.vel = self.flight.step(self.body.vel, cam_forward, input, &mut self.energy, dt);
+            self.events.flight_tap |= self.flight.tapped;
+            self.status = if self.flight.boosting {
+                "BOOST (-ENERGY)"
+            } else if self.charge_held {
+                "AIR BRAKE"
+            } else if self.flight.cruising {
+                "CRUISE (NO ENERGY)"
+            } else if self.move_held && self.energy <= 0.0 {
+                "NO ENERGY (LAND TO REGEN)"
+            } else {
+                "GLIDE"
+            };
+            self.body.step_relief = false;
+            self.body.step(field, dt, contacts);
+            self.events.impact = self.events.impact.max(self.body.take_impact());
+            return self.body.pos.y < FALL_OUT_Y;
+        }
+        self.move_pressed = false;
 
         if self.boost_grace_timer > 0.0 {
             self.boost_grace_timer -= dt;
@@ -347,7 +427,11 @@ impl Player {
         } else {
             self.no_input_time += dt;
             if self.is_grounded && !self.charge_held && self.boost_grace_timer <= 0.0 {
-                self.apply_coast(field, dt);
+                if self.fpv {
+                    self.apply_fpv_hold(dt);
+                } else {
+                    self.apply_coast(field, dt);
+                }
             }
         }
 
@@ -372,7 +456,8 @@ impl Player {
             }
         }
 
-        // 7. Jump
+        // 7. Jump; first person in the air: spread the wings (a press made in the air - the
+        //    jump's own press, made on the ground, never does)
         if self.jump_requested {
             self.jump_requested = false;
             if self.effectively_grounded {
@@ -380,6 +465,8 @@ impl Player {
                 self.events.jumped = true;
                 self.coyote_timer = 0.0;
                 self.effectively_grounded = false;
+            } else if self.fpv {
+                self.flight.deploy();
             }
         }
 
@@ -451,6 +538,34 @@ impl Player {
         let scale = (speed - drop).max(0.0) / speed;
         self.body.vel = along_n + tangent * scale;
         self.body.ang_vel = self.body.ang_vel * scale;
+    }
+
+    /// First person, on the ground, no LMB / RMB (after a dash's grace): stand still. The
+    /// motion along the ground is damped and parked when slow, then gravity's pull along the
+    /// ground normal is cancelled for the coming step (the contact carries the rest), so the
+    /// ball rests on a slope as on a floor.
+    fn apply_fpv_hold(&mut self, dt: f32) {
+        let ramp = smoothstep01(self.no_input_time / FPV_HOLD_RAMP_S);
+        if ramp <= 0.0 {
+            return;
+        }
+        let n = self.ground_normal;
+        let v = self.body.vel;
+        let along_n = n * v.dot(n);
+        let tangent = v - along_n;
+        let speed = tangent.length();
+        if speed < FPV_HOLD_STOP_SPEED && ramp >= 1.0 {
+            self.body.vel = along_n;
+            self.body.ang_vel = Vec3::ZERO;
+        } else if speed > 0.0 {
+            let drop = (speed * FPV_HOLD_DAMPING + FPV_HOLD_DECEL) * ramp * dt;
+            let scale = (speed - drop).max(0.0) / speed;
+            self.body.vel = along_n + tangent * scale;
+            self.body.ang_vel = self.body.ang_vel * scale;
+        }
+        let g = Vec3::new(0.0, crate::physics::GRAVITY, 0.0);
+        let pull = g - n * g.dot(n);
+        self.body.add_acceleration(pull * -ramp, dt);
     }
 
     /// Macro slope normal under the ball: smooth SDF gradient in the natural worlds,
@@ -779,5 +894,249 @@ mod brake_coast_tests {
         let (slope_dist, slope_dy) = travel(20, true);
         eprintln!("coast 3 s from 3 m/s: flat {flat_dist:.2} m, 20 deg downhill {slope_dist:.2} m (dy {slope_dy:.2})");
         assert!(slope_dist > flat_dist * 2.0 && slope_dy < -1.0, "parked on a 20 deg slope");
+    }
+
+    /// A ball settled on a TestRamp slope (`angle` deg, downhill = -Z), first person or not
+    fn on_ramp(angle: i32, fpv: bool) -> (Player, Field) {
+        let f = Field { terrain: TerrainType::TestRamp, iterations: angle, voxel_size: 0.25 };
+        let above = Vec3::new(0.3, 8.0, 0.1);
+        let (t, _) = f.raycast_voxel(above, Vec3::new(0.0, -1.0, 0.0), 30.0).expect("ramp");
+        let mut p = Player::new(Vec3::new(above.x, above.y - t + 0.52, above.z));
+        p.set_fpv(fpv);
+        (p, f)
+    }
+
+    /// exp/fpv-elytra: first person, hands off, the ball stays put on slopes (and stops when
+    /// let go rolling downhill); LMB rolls it off at once; the third person still rolls down
+    #[test]
+    fn first_person_holds_still_on_slopes() {
+        for angle in [0, 10, 20, 30] {
+            let (mut p, f) = on_ramp(angle, true);
+            run(&mut p, &f, ControlInput::default(), 1.0); // settle
+            let start = p.body.pos;
+            run(&mut p, &f, ControlInput::default(), 5.0);
+            let drift = (p.body.pos - start).length();
+            eprintln!("first person, {angle} deg, hands off 5 s: drift {drift:.4} m, speed {:.4}", p.body.vel.length());
+            assert!(p.is_grounded && drift < 0.02 && p.body.vel.length() < 0.05, "{angle} deg: drift {drift}");
+            assert!(p.body.ang_vel.length() < 1e-3, "{angle} deg: still spinning");
+        }
+        // let go rolling 6 m/s downhill on 20 deg: stops within 2 s, a few metres on
+        let (mut p, f) = on_ramp(20, true);
+        run(&mut p, &f, ControlInput::default(), 1.0);
+        p.body.vel = Vec3::new(0.0, -6.0 * 20f32.to_radians().sin(), -6.0 * 20f32.to_radians().cos());
+        p.body.ang_vel = Vec3::new(-6.0 / p.body.radius, 0.0, 0.0);
+        let start = p.body.pos;
+        run(&mut p, &f, ControlInput::default(), 2.0);
+        let stop_dist = (p.body.pos - start).length();
+        eprintln!("first person, 20 deg, let go at 6 m/s downhill: stopped after {stop_dist:.2} m");
+        assert!(p.body.vel.length() < 0.05 && stop_dist < 6.0, "{stop_dist} m, {:?}", p.body.vel);
+        // LMB: rolls off at once (downhill and uphill alike)
+        for (look, what) in [(Vec3::new(0.0, -0.2, -1.0), "downhill"), (Vec3::new(0.0, -0.2, 1.0), "uphill")] {
+            let (mut p, f) = on_ramp(20, true);
+            run(&mut p, &f, ControlInput::default(), 1.0);
+            let start = p.body.pos;
+            let mut cs = Vec::new();
+            let mv = ControlInput { move_held: true, ..ControlInput::default() };
+            let mut moved_at = None;
+            for i in 0..120 {
+                p.set_input(mv);
+                p.fixed_step(look.normalize(), &f, &mut cs);
+                if moved_at.is_none() && (p.body.pos - start).length() > 0.05 {
+                    moved_at = Some(i);
+                }
+            }
+            let d = (p.body.pos - start).length();
+            eprintln!("first person, 20 deg, LMB {what} 1 s: {d:.2} m (0.05 m after {moved_at:?} steps)");
+            assert!(d > 1.0 && moved_at.is_some_and(|i| i < 24), "{what}: {d} m, {moved_at:?}");
+        }
+        // the third person on the same slope: rolls down as before
+        let (mut p, f) = on_ramp(20, false);
+        run(&mut p, &f, ControlInput::default(), 1.0);
+        let start = p.body.pos;
+        run(&mut p, &f, ControlInput::default(), 3.0);
+        assert!(start.z - p.body.pos.z > 3.0 && p.body.pos.y < start.y - 1.0, "third person parked on 20 deg");
+    }
+}
+
+#[cfg(test)]
+mod flight_tests {
+    use super::*;
+    use crate::flight::{BASE_MAX_SPEED, TOP_SPEED};
+    use crate::sdf::TerrainType;
+
+    /// TestRamp planes: 0 deg a floor (solid below y = 0), 90 a wall (solid beyond z = 0),
+    /// 180 a ceiling (solid above y = 0)
+    fn plane(angle: i32) -> Field {
+        Field { terrain: TerrainType::TestRamp, iterations: angle, voxel_size: 0.25 }
+    }
+
+    fn step(p: &mut Player, f: &Field, input: ControlInput, nose: Vec3, cs: &mut Vec<Contact>) {
+        p.set_input(input);
+        p.fixed_step(nose.normalize(), f, cs);
+    }
+
+    fn idle_for(p: &mut Player, f: &Field, nose: Vec3, seconds: f32, cs: &mut Vec<Contact>) {
+        for _ in 0..(seconds / FIXED_DT).round() as usize {
+            step(p, f, ControlInput::default(), nose, cs);
+        }
+    }
+
+    const LEVEL: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 };
+
+    /// The tap's sound: one event per LMB press in flight (not while held on, not on the
+    /// ground); the boost's flag only while Energy burns - none once it is gone (the cruise)
+    #[test]
+    fn flight_sound_flags() {
+        let f = plane(0);
+        let mut cs = Vec::new();
+        let mut p = Player::new(Vec3::new(0.0, 80.0, 0.0));
+        p.set_fpv(true);
+        p.flight.deploy();
+        p.body.vel = Vec3::new(0.0, 0.0, 40.0);
+        p.energy = 10.0;
+        let press = ControlInput { move_held: true, move_pressed: true, ..ControlInput::default() };
+        let hold = ControlInput { move_held: true, ..ControlInput::default() };
+        step(&mut p, &f, press, LEVEL, &mut cs);
+        assert!(p.take_events().flight_tap);
+        let mut burning = 0;
+        let mut taps = 0;
+        for _ in 0..120 {
+            step(&mut p, &f, hold, LEVEL, &mut cs);
+            taps += p.take_events().flight_tap as u32;
+            burning += p.flight.boosting as u32;
+        }
+        assert_eq!(taps, 0, "held on: no more taps");
+        // 10 Energy last 0.2 s at 50 / s, after the 0.40 s tap phase
+        assert!(p.energy == 0.0 && (23..=26).contains(&burning), "burning {burning} steps");
+        assert!(p.flight.cruising && !p.flight.boosting && p.status == "CRUISE (NO ENERGY)");
+        // released, pressed again: one more tap
+        step(&mut p, &f, ControlInput::default(), LEVEL, &mut cs);
+        step(&mut p, &f, press, LEVEL, &mut cs);
+        assert!(p.take_events().flight_tap);
+        // on the ground (no flight): LMB rolls, no tap
+        let mut g = Player::new(Vec3::new(0.0, 0.52, 0.0));
+        g.set_fpv(true);
+        idle_for(&mut g, &f, LEVEL, 0.5, &mut cs);
+        step(&mut g, &f, press, LEVEL, &mut cs);
+        assert!(!g.take_events().flight_tap && !g.flight.active);
+    }
+
+    /// Space in the air spreads the wings, but not the press that jumped (held on) and not
+    /// in the third person; the landing folds them and resets the top speed to 60
+    #[test]
+    fn glide_needs_a_press_in_the_air_and_ends_on_landing() {
+        let f = plane(0);
+        let mut cs = Vec::new();
+        let mut p = Player::new(Vec3::new(0.1, 0.6, 0.1));
+        p.set_fpv(true);
+        idle_for(&mut p, &f, LEVEL, 0.5, &mut cs);
+        assert!(p.is_grounded);
+        // jump, Space held on for 0.4 s: a jump, no wings
+        let held = ControlInput { jump: false, ..ControlInput::default() };
+        step(&mut p, &f, ControlInput { jump: true, ..held }, LEVEL, &mut cs);
+        assert!(p.body.vel.y > 6.0 && !p.flight.active);
+        for _ in 0..48 {
+            step(&mut p, &f, held, LEVEL, &mut cs);
+        }
+        assert!(!p.flight.active && !p.effectively_grounded, "held jump spread the wings");
+        // pressed again in the air: wings out
+        step(&mut p, &f, ControlInput { jump: true, ..held }, LEVEL, &mut cs);
+        assert!(p.flight.active);
+        // boost the top speed, then glide down to the floor: the landing folds the wings
+        p.flight.max_speed = 150.0;
+        let down = Vec3::new(0.0, -0.6, 1.0);
+        for _ in 0..1200 {
+            step(&mut p, &f, ControlInput::default(), down, &mut cs);
+            if !p.flight.active {
+                break;
+            }
+        }
+        assert!(!p.flight.active && p.is_grounded, "still flying at {:?}", p.body.pos);
+        assert_eq!(p.flight.max_speed, BASE_MAX_SPEED);
+        assert_eq!(p.shown_max_speed(), p.current_max_speed);
+        // third person: Space in the air does nothing; the unlock survives a respawn
+        let mut q = Player::new(Vec3::new(0.0, 20.0, 0.0));
+        step(&mut q, &f, ControlInput { jump: true, ..ControlInput::default() }, LEVEL, &mut cs);
+        assert!(!q.flight.active);
+        p.respawn(Vec3::new(0.0, 20.0, 0.0));
+        assert!(p.fpv && !p.flight.active);
+        step(&mut p, &f, ControlInput { jump: true, ..ControlInput::default() }, LEVEL, &mut cs);
+        assert!(p.flight.active);
+        // back to the third person mid-flight: a plain ball in the air
+        p.set_fpv(false);
+        assert!(!p.flight.active && p.flight.max_speed == BASE_MAX_SPEED);
+    }
+
+    /// In flight at 220 m/s (1.8 m per fixed step, 3.7 ball radii) into a floor, a wall and
+    /// a ceiling: never through, never in; the wall and the ceiling slide the ball along
+    #[test]
+    fn no_tunnelling_at_top_speed() {
+        let mut cs = Vec::new();
+        let r = 0.5;
+        // (field angle, start, direction, clearance from the surface at a position)
+        type Case = (i32, Vec3, Vec3, fn(Vec3) -> f32);
+        let cases: [Case; 4] = [
+            (0, Vec3::new(0.0, 30.0, 0.0), Vec3::new(0.0, -0.7, 0.7), |p| p.y),
+            (90, Vec3::new(0.0, 50.0, -40.0), Vec3::new(0.0, 0.0, 1.0), |p| -p.z),
+            (90, Vec3::new(0.0, 50.0, -40.0), Vec3::new(0.7, 0.0, 0.7), |p| -p.z),
+            (180, Vec3::new(0.0, -30.0, 0.0), Vec3::new(0.0, 0.7, 0.7), |p| -p.y),
+        ];
+        for (angle, start, dir, clearance) in cases {
+            let f = plane(angle);
+            let mut p = Player::new(start);
+            p.set_fpv(true);
+            p.flight.deploy();
+            p.flight.max_speed = TOP_SPEED;
+            let dir = dir.normalize();
+            p.body.vel = dir * TOP_SPEED;
+            let mut min_clear = f32::MAX;
+            for _ in 0..90 {
+                step(&mut p, &f, ControlInput::default(), dir, &mut cs);
+                min_clear = min_clear.min(clearance(p.body.pos));
+            }
+            eprintln!("{angle} deg {dir:?}: closest centre {min_clear:.3} m, then {:?} at {:.1} m/s", p.body.pos, p.speed());
+            assert!(min_clear > r - 0.05, "{angle} deg: centre {min_clear} m from the surface");
+            assert!(p.body.pos.x.is_finite() && p.body.vel.length().is_finite());
+            match angle {
+                0 => assert!(!p.flight.active && p.is_grounded, "floor: not landed"),
+                _ => assert!(p.flight.active, "{angle} deg: a wall / ceiling is no landing"),
+            }
+        }
+    }
+
+    /// A floating-origin shift (whole 256 m periods) in the middle of a 200+ m/s boost
+    /// changes nothing but the position, by exactly the shift
+    #[test]
+    fn origin_shift_mid_flight() {
+        let f = plane(0);
+        let mut cs = Vec::new();
+        let mk = || {
+            let mut p = Player::new(Vec3::new(10.0, 60.0, 10.0));
+            p.set_fpv(true);
+            p.flight.deploy();
+            p.flight.max_speed = TOP_SPEED;
+            p.body.vel = Vec3::new(0.0, 0.0, 200.0);
+            p
+        };
+        let (mut a, mut b) = (mk(), mk());
+        let nose = Vec3::new(0.3, 0.05, 1.0);
+        let boost = ControlInput { move_held: true, move_pressed: true, ..ControlInput::default() };
+        let delta = Vec3::new(-256.0, 0.0, -512.0);
+        for i in 0..240 {
+            let input = if i == 0 { boost } else { ControlInput { move_pressed: false, ..boost } };
+            step(&mut a, &f, input, nose, &mut cs);
+            step(&mut b, &f, input, nose, &mut cs);
+            if i == 100 {
+                b.shift(delta);
+            }
+        }
+        assert!(a.speed() > 180.0 && a.flight.active, "speed {}", a.speed());
+        let gap = b.body.pos - a.body.pos - delta;
+        let dv = b.body.vel - a.body.vel;
+        assert!(gap.length() < 1e-2 && dv.length() < 1e-3, "gap {gap:?} dv {dv:?}");
+        assert_eq!(a.flight.max_speed, b.flight.max_speed);
+        assert_eq!(a.energy, b.energy);
+        let gap = b.prev_pos - a.prev_pos - delta;
+        assert!(gap.length() < 1e-2, "render interpolation: {gap:?}");
     }
 }
