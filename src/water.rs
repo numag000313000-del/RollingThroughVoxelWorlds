@@ -665,10 +665,38 @@ mod tests {
         crate::sdf::evaluate(ph, 4, TerrainType::MengerCathedral) >= ph.y - FLOOR_Y - 1e-3
     }
 
+    /// ...or where the ray `rd` meets the water plane before the plane of that nearest wall (a
+    /// stopped ray down a corridor, nearer a side wall it runs along or away from)
+    fn fixup_floors(ph: Vec3, rd: Vec3) -> bool {
+        let f = |x: f32, y: f32, z: f32| crate::sdf::evaluate(Vec3::new(x, y, z), 4, TerrainType::MengerCathedral);
+        let d = f(ph.x, ph.y, ph.z);
+        if floor_nearest(ph) {
+            return true;
+        }
+        if d <= 0.0 {
+            return false;
+        }
+        let e = 0.01;
+        let n = Vec3::new(
+            f(ph.x + e, ph.y, ph.z) - f(ph.x - e, ph.y, ph.z),
+            f(ph.x, ph.y + e, ph.z) - f(ph.x, ph.y - e, ph.z),
+            f(ph.x, ph.y, ph.z + e) - f(ph.x, ph.y, ph.z - e),
+        )
+        .normalize();
+        (ph.y - FLOOR_Y - DEPTH) * n.dot(rd) > d * rd.y
+    }
+
     #[test]
     fn far_floor_fixup_spares_wall_feet() {
         let start = SRC.find("void CSWater(").unwrap();
-        assert!(SRC[start..].contains("floorHit = hitH < WaterMengerSDF(ro + rd * tEnd);"));
+        assert!(SRC[start..].contains("floorHit = hitH < d;"));
+        assert!(SRC[start..].contains(
+            "floorHit = (hitH - (WATER_Y - WATER_FLOOR_Y)) * dot(WaterMengerNormal(ph), rd) > d * rd.y;"
+        ));
+        let toward = Vec3::new(-1.0, -0.02, 0.0).normalize();
+        let away = Vec3::new(1.0, -0.02, 0.0).normalize();
+        let along = Vec3::new(0.0, -0.02, 1.0).normalize();
+        let (mut open, mut along_kept) = (0, 0);
         // Grazing rays (2 % down) stopped on a pillar's face 0.5-2 m over the floor: the water
         // plane under such a ray lies tens of metres behind the face, often in the open beyond,
         // and that test alone flooded the wall's foot (triangles along the waterline)
@@ -688,10 +716,20 @@ mod tests {
                     feet += 1;
                     flooded_before += usize::from(!pillar(ph.x - (h - DEPTH) / 0.02, z));
                     assert!(!floor_nearest(ph), "{ph:?}");
+                    // a ray into the face stays dry; one running away from it (down the
+                    // corridor in front: the far dark line under the vanishing line) or along
+                    // it reaches the water
+                    assert!(!fixup_floors(ph, toward), "{ph:?}");
+                    if crate::sdf::evaluate(ph, 4, TerrainType::MengerCathedral) > 0.0 {
+                        open += 1; // (not inside a slab at this height: no ray stops there)
+                        assert!(fixup_floors(ph, away), "{ph:?}");
+                        along_kept += usize::from(fixup_floors(ph, along));
+                    }
                 }
             }
         }
         assert!(feet > 100 && flooded_before > feet / 10, "{flooded_before} of {feet}");
+        assert!(open > 100 && along_kept * 10 > open * 9, "{along_kept} of {open}");
         // the open floor: a stopped grazing ray over it (up to 0.06 t, the far dark line) is
         // still taken down onto it
         let [x, z] = open_spot(12.0);
