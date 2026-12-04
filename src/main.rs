@@ -694,6 +694,12 @@ fn run() -> Result<()> {
         if let Some(charge) = ev.dash {
             audio.trigger(AudioEvent::Dash, charge);
         }
+        // the flight: a sound per LMB press, the boost's loop while it burns Energy (not
+        // while the simulation is frozen)
+        if ev.flight_tap {
+            audio.trigger(AudioEvent::FlightTap, 1.0);
+        }
+        audio.set_flight_boost(player.flight.boosting && sim_dt > 0.0);
         probe.update(&ws.field, player.body.pos, dt);
         // (the state before the impact: a landing in the water reads it with the event)
         audio.set_state(&AudioState {

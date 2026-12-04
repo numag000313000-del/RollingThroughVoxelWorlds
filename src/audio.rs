@@ -40,6 +40,8 @@ pub struct AudioShared {
     enclosure: AtomicU32,
     room_size: AtomicU32,
     wet: AtomicU32,
+    /// The flight's boost burning Energy (its loop)
+    boosting: AtomicBool,
     muted: AtomicBool,
     focused: AtomicBool,
     event_count: [AtomicU32; EVENT_COUNT],
@@ -73,6 +75,7 @@ impl AudioShared {
             enclosure: AtomicU32::new(0),
             room_size: AtomicU32::new(0.5f32.to_bits()),
             wet: AtomicU32::new(0),
+            boosting: AtomicBool::new(false),
             muted: AtomicBool::new(false),
             focused: AtomicBool::new(true),
             event_count: std::array::from_fn(|_| AtomicU32::new(0)),
@@ -107,6 +110,7 @@ impl AudioShared {
             room_size: f(&self.room_size),
             wet: f(&self.wet),
             events,
+            boosting: self.boosting.load(Ordering::Relaxed),
         }
     }
 }
@@ -159,6 +163,13 @@ impl Audio {
         sh.enclosure.store(f32_bits(s.enclosure), Ordering::Relaxed);
         sh.room_size.store(f32_bits(s.room_size), Ordering::Relaxed);
         sh.wet.store(f32_bits(s.wet), Ordering::Relaxed);
+    }
+
+    /// The flight's boost loop on / off (on only while it burns Energy). Separate from
+    /// `AudioState`, which tools/sound_lab builds field by field (it never flies).
+    #[allow(dead_code)]
+    pub fn set_flight_boost(&self, on: bool) {
+        self.shared.boosting.store(on, Ordering::Relaxed);
     }
 
     pub fn trigger(&self, event: AudioEvent, strength: f32) {

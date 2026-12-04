@@ -10,7 +10,8 @@
 //!  - LMB: each press a free pulse (TAP_ACCEL for TAP_S, no Energy) up to the flight's top
 //!    speed; held on past TAP_S, the boost burns BOOST_ENERGY_RATE Energy per second and
 //!    raises that top speed by SPEED_PER_ENERGY per Energy burnt (60 -> 220 m/s for the full
-//!    200), kept until the landing
+//!    200), kept until the landing; with no Energy left (or none to start with) the held
+//!    press cruises instead: CRUISE_ACCEL along the nose up to that top speed, never raising it
 //!  - RMB: air brake
 //!
 //! The ball's own gravity and contacts stay physics.rs's (`SphereBody::step`): this only
@@ -34,6 +35,9 @@ pub const TAP_S: f32 = 0.40;
 pub const TAP_ACCEL: f32 = 40.0;
 /// The held boost's acceleration along the nose (m/s^2; its top speed rises 40 m/s per s)
 pub const BOOST_ACCEL: f32 = 60.0;
+/// Held past TAP_S with no Energy: thrust along the nose up to the flight's top speed (m/s^2;
+/// 220 m/s holds against the drag, 4.4 m/s^2 there, and a climb's share of gravity)
+pub const CRUISE_ACCEL: f32 = 40.0;
 /// Share of the weight the wings carry with the nose level, in full from STALL_SPEED (m/s)
 const LIFT_SHARE: f32 = 0.75;
 const STALL_SPEED: f32 = 15.0;
@@ -64,8 +68,12 @@ pub struct Flight {
     pub max_speed: f32,
     /// Energy the held boost burnt since take-off
     pub spent: f32,
-    /// The held boost burnt Energy in the last step
+    /// The held boost burnt Energy in the last step (the boost's sound plays on this)
     pub boosting: bool,
+    /// Held past TAP_S with no Energy in the last step: the cruise thrust (silent)
+    pub cruising: bool,
+    /// LMB was pressed in the last step (the tap's sound)
+    pub tapped: bool,
     /// How long LMB has been held (s)
     hold: f32,
     /// What is left of the tap's pulse (s)
@@ -74,7 +82,16 @@ pub struct Flight {
 
 impl Flight {
     pub const fn new() -> Self {
-        Flight { active: false, max_speed: BASE_MAX_SPEED, spent: 0.0, boosting: false, hold: 0.0, pulse: 0.0 }
+        Flight {
+            active: false,
+            max_speed: BASE_MAX_SPEED,
+            spent: 0.0,
+            boosting: false,
+            cruising: false,
+            tapped: false,
+            hold: 0.0,
+            pulse: 0.0,
+        }
     }
 
     /// Spread the wings: a fresh flight at BASE_MAX_SPEED
@@ -108,7 +125,8 @@ impl Flight {
         v = v + (nose * speed - v) * (1.0 - (-STEER_RATE * dt).exp());
         v = v * (-DRAG * dt).exp();
 
-        // LMB: a pulse per press, the held boost beyond TAP_S
+        // LMB: a pulse per press, the held boost beyond TAP_S (the cruise without Energy)
+        self.tapped = input.boost_pressed;
         if input.boost_pressed {
             self.pulse = TAP_S;
             self.hold = 0.0;
@@ -125,13 +143,21 @@ impl Flight {
                 }
             }
         }
-        self.boosting = input.boost_held && self.hold > TAP_S && *energy > 0.0;
+        let held_on = input.boost_held && self.hold > TAP_S;
+        self.boosting = held_on && *energy > 0.0;
+        self.cruising = held_on && !self.boosting;
         if self.boosting {
             let used = (BOOST_ENERGY_RATE * dt).min(*energy);
             *energy -= used;
             self.spent += used;
             self.max_speed = (BASE_MAX_SPEED + SPEED_PER_ENERGY * self.spent).min(TOP_SPEED);
             v = v + nose * (BOOST_ACCEL * dt);
+        } else if self.cruising && v.length() < self.max_speed {
+            v = v + nose * (CRUISE_ACCEL * dt);
+            let s = v.length();
+            if s > self.max_speed {
+                v = v * (self.max_speed / s);
+            }
         }
 
         // RMB: air brake
@@ -220,6 +246,45 @@ mod tests {
         let burnt = 200.0 - e;
         assert!(burnt > 4.0 && burnt < 6.0, "0.1 s past the threshold burnt {burnt}");
         assert!((f.max_speed - (BASE_MAX_SPEED + SPEED_PER_ENERGY * burnt)).abs() < 1e-3);
+    }
+
+    /// No Energy: the held press cruises up to the top speed it has (220 after a full burn,
+    /// 60 with none ever burnt) and holds it, level and in a gentle climb, never raising it;
+    /// `tapped` marks the press's step only, `boosting` (the sound) never shows
+    #[test]
+    fn energy_zero_hold_cruises_at_the_top_speed() {
+        let press = FlightInput { boost_pressed: true, boost_held: true, ..Default::default() };
+        let hold = FlightInput { boost_held: true, ..Default::default() };
+        // all 200 burnt: max 220
+        let mut f = flying();
+        let (mut v, mut e) = (Vec3::new(0.0, 0.0, 40.0), 200.0);
+        fly(&mut f, &mut v, LEVEL, press, &mut e, FIXED_DT);
+        assert!(f.tapped);
+        fly(&mut f, &mut v, LEVEL, hold, &mut e, FIXED_DT);
+        assert!(!f.tapped);
+        fly(&mut f, &mut v, LEVEL, hold, &mut e, TAP_S + 4.5);
+        assert_eq!(e, 0.0);
+        assert_eq!(f.max_speed, TOP_SPEED);
+        for (nose, what, seconds) in [(LEVEL, "level", 10.0), (Vec3::new(0.0, 0.26, 1.0).normalize(), "15 deg climb", 5.0)] {
+            fly(&mut f, &mut v, nose, hold, &mut e, seconds);
+            eprintln!("no Energy, held, {what}: {:.2} m/s (top {})", v.length(), f.max_speed);
+            assert!(v.length() > TOP_SPEED - 1.0 && v.length() <= TOP_SPEED + 0.5, "{what}: {}", v.length());
+            assert!(f.cruising && !f.boosting && !f.tapped);
+            assert_eq!(f.max_speed, TOP_SPEED);
+            assert_eq!(e, 0.0);
+        }
+        // released: no cruise, the glide slows
+        fly(&mut f, &mut v, LEVEL, FlightInput::default(), &mut e, 3.0);
+        assert!(!f.cruising && v.length() < TOP_SPEED - 5.0, "released {}", v.length());
+        // none from the start: up to 60 and held there, nothing burnt, the top stays 60
+        let mut f = flying();
+        let (mut v, mut e) = (Vec3::new(0.0, 0.0, 30.0), 0.0);
+        fly(&mut f, &mut v, LEVEL, press, &mut e, FIXED_DT);
+        fly(&mut f, &mut v, LEVEL, hold, &mut e, 6.0);
+        assert!(f.cruising && !f.boosting);
+        assert!(v.length() > BASE_MAX_SPEED - 0.5 && v.length() <= BASE_MAX_SPEED + 0.01, "{}", v.length());
+        assert_eq!(f.max_speed, BASE_MAX_SPEED);
+        assert_eq!(f.spent, 0.0);
     }
 
     /// Held: 50 Energy raise the top speed by 40 m/s, all 200 take it to 220, and it stays

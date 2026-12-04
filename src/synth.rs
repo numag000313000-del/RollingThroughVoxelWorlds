@@ -1,7 +1,8 @@
 //! Real-time procedural audio shared by the game and tools/sound_lab.
 //! Loops (rolling / wind / charge), one-shot SFX, a chord-pad BGM driven by
 //! `chord_data::WorldBgmData`, and a master bus (ping-pong delay, Schroeder reverb,
-//! DC blocker, tanh limiter). Every tunable value comes from `SoundParams`.
+//! DC blocker, tanh limiter). Every tunable value comes from `SoundParams`, except the
+//! flight's tap and boost sounds (exp/fpv-elytra), which keep their own constants here.
 //! Buffers are allocated in `new()`; `render_stereo` never allocates and never locks.
 
 use std::f32::consts::{PI, TAU};
@@ -10,7 +11,7 @@ use crate::chord_data::{WorldBgmData, WORLD_BGM};
 use crate::sound_params::{SoundParams, DEFAULT_PARAMS};
 
 pub const SAMPLE_RATE: f32 = 48_000.0;
-pub const EVENT_COUNT: usize = 7;
+pub const EVENT_COUNT: usize = 8;
 
 /// Mix-mute bits for `AudioSnapshot::mix_mute` (solo / mute in tools/sound_lab)
 #[allow(dead_code)]
@@ -40,6 +41,8 @@ pub enum AudioEvent {
     WaterEntry = 5,
     /// Out of it: strength = speed up (m/s)
     WaterExit = 6,
+    /// LMB pressed in flight (first person): a light puff with a rising chime
+    FlightTap = 7,
 }
 
 /// Game state as seen by the audio thread for one block.
@@ -65,6 +68,8 @@ pub struct AudioSnapshot {
     pub wet: f32,
     /// Per event kind: (monotonic counter, strength of the latest event)
     pub events: [(u32, f32); EVENT_COUNT],
+    /// The flight's held boost is burning Energy (never with none left): its loop plays
+    pub boosting: bool,
 }
 
 // ---------------------------------------------------------------------------
@@ -216,6 +221,10 @@ enum ShotKind {
     Liftoff,
     /// A droplet falling back (f0: its pitch)
     Drop,
+    /// Flight tap: a clean puff of air, swept up
+    FlightPuff,
+    /// Flight tap: one note of its rising chime (f0: its pitch)
+    FlightChime,
 }
 
 #[derive(Clone, Copy)]
@@ -257,6 +266,8 @@ impl OneShot {
             ShotKind::Splash => p.splash_noise_time.max(p.splash_tone_time).max(0.3) + 0.01,
             ShotKind::Liftoff => p.liftoff_time + 0.01,
             ShotKind::Drop => 0.08,
+            ShotKind::FlightPuff => TAP_PUFF_TIME + 0.01,
+            ShotKind::FlightChime => TAP_CHIME_TIME,
         }
     }
 
@@ -366,6 +377,23 @@ impl OneShot {
                 let env = (t / 0.001).min(1.0) * (-t / 0.012).exp();
                 let s = sine(self.phase) * env * p.drop_gain;
                 (s, s, p.water_send)
+            }
+            ShotKind::FlightPuff => {
+                // noise band-passed, its centre swept up TAP_PUFF_HZ, gone in TAP_PUFF_TIME
+                let u = (t / TAP_PUFF_TIME).min(1.0);
+                let fc = TAP_PUFF_HZ[0] * (TAP_PUFF_HZ[1] / TAP_PUFF_HZ[0]).powf(u);
+                let n = self.svf.band(rng.white(), &SvfCoef::new(fc, TAP_PUFF_Q));
+                let env = (t / 0.004).min(1.0) * (1.0 - u).powi(2);
+                let s = n * env * TAP_PUFF_GAIN;
+                (s, s, TAP_SEND)
+            }
+            ShotKind::FlightChime => {
+                // a clear sine with a touch of its octave: quick attack, a short ring, faded
+                // right out by the end (no cut)
+                self.phase = wrap(self.phase + self.f0 * dt);
+                let env = (t / 0.003).min(1.0) * (-t / TAP_CHIME_DECAY).exp() * (1.0 - t / TAP_CHIME_TIME).max(0.0);
+                let s = (sine(self.phase) + 0.12 * sine(wrap(self.phase * 2.0))) * env * TAP_CHIME_GAIN;
+                (s, s, TAP_SEND)
             }
         };
         self.t += dt;
@@ -503,6 +531,42 @@ const REVERB_FEEDBACK_CAP: f32 = 0.94;
 /// BGM low-pass cutoff in the open (effectively bypassed)
 const CAVE_LPF_OPEN_HZ: f32 = 18_000.0;
 
+// Flight sounds (exp/fpv-elytra). Their own constants, outside SoundParams (the sound_lab
+// presets are untouched); in the SFX group (mix / mute / focus as every one-shot). Pitches sit
+// on the world's chord key, moved into the octave from C5 (FLIGHT_ROOT_LO).
+const FLIGHT_ROOT_LO: f32 = 72.0;
+/// Tap: a clean air puff (band-passed noise swept up, ~0.16 s) under a quick rising chime
+/// (root, fifth, octave, TAP_ARP_S apart, ringing ~0.3 s)
+const TAP_PUFF_TIME: f32 = 0.16;
+const TAP_PUFF_HZ: [f32; 2] = [1600.0, 4200.0];
+const TAP_PUFF_Q: f32 = 1.4;
+const TAP_PUFF_GAIN: f32 = 0.16;
+const TAP_ARP: [f32; 3] = [0.0, 7.0, 12.0];
+const TAP_ARP_S: f32 = 0.035;
+const TAP_CHIME_TIME: f32 = 0.38;
+const TAP_CHIME_DECAY: f32 = 0.1;
+const TAP_CHIME_GAIN: f32 = 0.045;
+const TAP_SEND: f32 = 0.25;
+/// A press this soon after the last makes no sound; the chime waits TAP_CHIME_GAP_S
+const TAP_COOLDOWN_S: f32 = 0.06;
+const TAP_CHIME_GAP_S: f32 = 0.14;
+/// Boost (only while Energy burns): a bright air stream (band-passed noise whose centre
+/// rises 1.8 -> 4.2 kHz from 60 to 220 m/s, breathing slowly) and a soft shimmer of root,
+/// fifth, ninth and octave (sine + a little triangle, each with its own slow tremolo; the
+/// ninth and octave open up with the speed). Eased in over BOOST_ATTACK_S, out over
+/// BOOST_RELEASE_S (-35 dB in 0.1 s: no click when the Energy runs out or LMB is let go)
+const BOOST_ATTACK_S: f32 = 0.06;
+const BOOST_RELEASE_S: f32 = 0.025;
+const BOOST_AIR_HZ: [f32; 2] = [1800.0, 4200.0];
+const BOOST_AIR_Q: f32 = 1.6;
+const BOOST_AIR_GAIN: f32 = 0.08;
+const BOOST_CHORD: [f32; 4] = [0.0, 7.0, 14.0, 12.0];
+const BOOST_CHORD_GAIN: [f32; 4] = [0.03, 0.024, 0.015, 0.018];
+const BOOST_CHORD_PAN: [f32; 4] = [0.0, -0.35, 0.35, 0.0];
+/// Tremolo rates of the four notes and the air's sweep (Hz)
+const BOOST_LFO_HZ: [f32; 5] = [3.1, 4.3, 5.3, 3.7, 0.7];
+const BOOST_SEND: f32 = 0.15;
+
 #[derive(Clone, Copy, Default)]
 struct PadVoice {
     freq: f32,
@@ -574,6 +638,18 @@ pub struct AudioSynth {
     shimmer_svf: Svf,
 
     shots: [OneShot; MAX_SHOTS],
+
+    // flight: the tap's cooldown clocks, the boost loop
+    tap_age: f32,
+    chime_age: f32,
+    boost_s: f32,
+    boost_air_svf: [Svf; 2],
+    boost_air_c: [SvfCoef; 2],
+    boost_air_gain: f32,
+    boost_ph: [f32; 4],
+    boost_freq: [f32; 4],
+    boost_amp: [f32; 4],
+    boost_lfo: [f32; 5],
 
     // BGM
     music_world: usize,
@@ -649,6 +725,16 @@ impl AudioSynth {
             charge_pulse: 0.0,
             shimmer_svf: Svf::default(),
             shots: [OneShot::OFF; MAX_SHOTS],
+            tap_age: 10.0,
+            chime_age: 10.0,
+            boost_s: 0.0,
+            boost_air_svf: [Svf::default(); 2],
+            boost_air_c: [SvfCoef::new(BOOST_AIR_HZ[0], BOOST_AIR_Q); 2],
+            boost_air_gain: 0.0,
+            boost_ph: [0.0; 4],
+            boost_freq: [0.0; 4],
+            boost_amp: [0.0; 4],
+            boost_lfo: [0.0, 0.25, 0.5, 0.75, 0.0],
             music_world: 0,
             bgm_gain: 0.0,
             step: 0,
@@ -766,6 +852,28 @@ impl AudioSynth {
                     self.spawn_drop(0.05, 0.4, g);
                 }
             }
+            AudioEvent::FlightTap => {
+                // hammered presses: none closer than TAP_COOLDOWN_S, the chime at most every
+                // TAP_CHIME_GAP_S (the puff alone between) - no pile-up
+                if self.tap_age < TAP_COOLDOWN_S {
+                    return;
+                }
+                self.tap_age = 0.0;
+                self.spawn(OneShot { kind: ShotKind::FlightPuff, ..base });
+                if self.chime_age >= TAP_CHIME_GAP_S {
+                    self.chime_age = 0.0;
+                    let root = self.flight_root();
+                    for (i, off) in TAP_ARP.iter().enumerate() {
+                        self.spawn(OneShot {
+                            kind: ShotKind::FlightChime,
+                            delay: i as f32 * TAP_ARP_S,
+                            f0: midi_hz(root + off),
+                            pan: (i as f32 - 1.0) * 0.3,
+                            ..base
+                        });
+                    }
+                }
+            }
             AudioEvent::Shard => {
                 // rising arpeggio over the current chord root; the 4th resolves to a maj9 chord
                 let count = strength.round().clamp(1.0, 4.0) as usize;
@@ -808,6 +916,19 @@ impl AudioSynth {
         }
     }
 
+    /// The flight sounds' root (MIDI): the current world's chord key (its first chord's lowest
+    /// note, transposed) moved into the octave from FLIGHT_ROOT_LO
+    fn flight_root(&self) -> f32 {
+        let w = self.worlds[self.music_world];
+        let low = w
+            .steps
+            .first()
+            .map(|s| s.notes[..(s.count as usize).clamp(1, 6)].iter().copied().min().unwrap_or(62))
+            .unwrap_or(62) as f32
+            + w.transpose as f32;
+        FLIGHT_ROOT_LO + (low - FLIGHT_ROOT_LO).rem_euclid(12.0)
+    }
+
     /// A droplet after `from` .. `from + span` s, at a random pitch and place
     fn spawn_drop(&mut self, from: f32, span: f32, gain: f32) {
         let u = 0.5 + 0.5 * self.rng.white();
@@ -825,6 +946,7 @@ impl AudioSynth {
             AudioEvent::WorldSwitch,
             AudioEvent::WaterEntry,
             AudioEvent::WaterExit,
+            AudioEvent::FlightTap,
         ];
         for (i, kind) in KINDS.iter().enumerate() {
             let (count, strength) = snap.events[i];
@@ -871,6 +993,29 @@ impl AudioSynth {
         for (i, g) in self.part_gain.iter_mut().enumerate() {
             let target = if snap.mix_mute & (1 << i) != 0 { 0.0 } else { 1.0 };
             *g += (target - *g) * smooth_k(0.03, rate);
+        }
+
+        // Flight: the tap's clocks; the boost's gate eases in / out, its air band and upper
+        // notes open with the speed
+        self.tap_age = (self.tap_age + block_dt).min(10.0);
+        self.chime_age = (self.chime_age + block_dt).min(10.0);
+        let (target, time) = if snap.boosting { (1.0, BOOST_ATTACK_S) } else { (0.0, BOOST_RELEASE_S) };
+        self.boost_s += (target - self.boost_s) * smooth_k(time, rate);
+        if self.boost_s > 1e-5 {
+            let lift = smoothstep(60.0, 220.0, self.speed_s);
+            for (ph, hz) in self.boost_lfo.iter_mut().zip(BOOST_LFO_HZ) {
+                *ph = wrap(*ph + hz * block_dt);
+            }
+            let sweep = 1.0 + 0.08 * sine(self.boost_lfo[4]);
+            let fc = BOOST_AIR_HZ[0] * (BOOST_AIR_HZ[1] / BOOST_AIR_HZ[0]).powf(lift) * sweep;
+            self.boost_air_c = [SvfCoef::new(fc * 0.96, BOOST_AIR_Q), SvfCoef::new(fc * 1.04, BOOST_AIR_Q)];
+            self.boost_air_gain = BOOST_AIR_GAIN * (0.7 + 0.3 * lift);
+            let root = self.flight_root();
+            for k in 0..4 {
+                self.boost_freq[k] = midi_hz(root + BOOST_CHORD[k]);
+                let open = if k >= 2 { 0.4 + 0.6 * lift } else { 1.0 };
+                self.boost_amp[k] = BOOST_CHORD_GAIN[k] * open * (0.8 + 0.2 * sine(self.boost_lfo[k]));
+            }
         }
 
         // Rolling: band-pass follows the speed (log)
@@ -989,6 +1134,8 @@ impl AudioSynth {
             let room = (room_base + room_add).min(REVERB_FEEDBACK_CAP.max(room_base));
             let damp = (p.reverb_damp + p.cave_damping_shift * cave).clamp(0.0, 0.95);
             let wet = p.reverb_wet * (1.0 + cave * p.cave_reverb_wet_boost.max(0.0));
+            let boost_gain = self.boost_s * g_sfx;
+            let boost_pan = BOOST_CHORD_PAN.map(pan_gains);
 
             for frame in out[i..i + n].iter_mut() {
                 let mut l = 0.0f32;
@@ -1072,6 +1219,24 @@ impl AudioSynth {
                             cave_send += (sl + sr) * 0.5 * g_sfx * cave_sfx_send;
                         }
                     }
+                }
+
+                // --- flight boost: bright air stream + chord shimmer (only while Energy burns) ---
+                if boost_gain > 1e-5 {
+                    let mut bl = self.boost_air_svf[0].band(self.rng.white(), &self.boost_air_c[0]) * self.boost_air_gain;
+                    let mut br = self.boost_air_svf[1].band(self.rng.white(), &self.boost_air_c[1]) * self.boost_air_gain;
+                    for k in 0..4 {
+                        self.boost_ph[k] = wrap(self.boost_ph[k] + self.boost_freq[k] * dt);
+                        let ph = self.boost_ph[k];
+                        let x = (sine(ph) + 0.15 * tri(ph)) * self.boost_amp[k];
+                        bl += x * boost_pan[k].0;
+                        br += x * boost_pan[k].1;
+                    }
+                    l += bl * boost_gain;
+                    r += br * boost_gain;
+                    let mono = (bl + br) * 0.5 * boost_gain;
+                    rev_send += mono * BOOST_SEND;
+                    cave_send += mono * cave_sfx_send;
                 }
 
                 // --- BGM: chord pad (2 crossfading layers) + sub bass ---
@@ -1185,6 +1350,7 @@ mod tests {
         *counter += 1;
         // wading every other call (the dry roll then gives way to it; the thud is cut)
         st.wet = (*counter % 2) as f32;
+        st.boosting = !counter.is_multiple_of(3);
         st.events = [
             (*counter, 1.0),
             (*counter, 1.0),
@@ -1193,6 +1359,7 @@ mod tests {
             (*counter, world as f32),
             (*counter, 60.0),
             (*counter, 20.0),
+            (*counter, 1.0),
         ];
         render(s, &st, seconds)
     }
@@ -1314,7 +1481,7 @@ mod tests {
                     st.room_size = room;
                     counter += 1;
                     st.wet = (counter % 2) as f32;
-                    st.events = [(counter, 1.0), (counter, 1.0), (counter, 80.0), (counter, 4.0), (counter, 0.0), (counter, 30.0), (counter, 8.0)];
+                    st.events = [(counter, 1.0), (counter, 1.0), (counter, 80.0), (counter, 4.0), (counter, 0.0), (counter, 30.0), (counter, 8.0), (counter, 1.0)];
                     let out = render(&mut s, &st, 0.8);
                     assert_clean(&out, &format!("base {base}, corner {corner}, enc {enc}, room {room}"));
                 }
@@ -1488,5 +1655,110 @@ mod tests {
                 assert_clean(&render(&mut s, &st, 0.2), &format!("speed {speed}"));
             }
         }
+    }
+
+    /// Only the one-shots and the flight boost: roll, wind, charge and BGM muted
+    fn sfx_only(world: u32, speed: f32) -> AudioSnapshot {
+        let mut st = snap(world, 1.0);
+        st.mix_mute = MIX_ROLL | MIX_WIND | MIX_CHARGE | MIX_BGM;
+        st.speed = speed;
+        st
+    }
+
+    fn peak(x: &[[f32; 2]]) -> f32 {
+        x.iter().fold(0.0f32, |m, f| m.max(f[0].abs()).max(f[1].abs()))
+    }
+
+    /// Largest sample-to-sample step (a click shows as one far above the signal's own)
+    fn max_step(x: &[[f32; 2]]) -> f32 {
+        x.windows(2).fold(0.0f32, |m, w| m.max((w[1][0] - w[0][0]).abs()).max((w[1][1] - w[0][1]).abs()))
+    }
+
+    /// High-frequency share: rms of the first difference over the rms
+    fn brightness(x: &[[f32; 2]]) -> f32 {
+        let d: Vec<[f32; 2]> = x.windows(2).map(|w| [w[1][0] - w[0][0], w[1][1] - w[0][1]]).collect();
+        rms(&d) / rms(x).max(1e-9)
+    }
+
+    /// exp/fpv-elytra, the flight tap: clearly audible and clean in every world, then gone
+    /// (reverb included); hammered presses (one per 16 ms block) never come near clipping
+    #[test]
+    fn flight_tap_rings_then_dies_away() {
+        for world in 0..3u32 {
+            let mut s = AudioSynth::new();
+            let mut st = sfx_only(world, 80.0);
+            render(&mut s, &st, 1.0);
+            let quiet = rms(&render(&mut s, &st, 0.2));
+            st.events[AudioEvent::FlightTap as usize] = (1, 1.0);
+            let out = render(&mut s, &st, 0.5);
+            assert_clean(&out, "tap");
+            let (pk, r) = (peak(&out), rms(&out));
+            let tail = render(&mut s, &st, 2.5);
+            let end = rms(&tail[tail.len() - 9_600..]);
+            eprintln!("world {world} flight tap: peak {pk:.4}, rms {r:.4} (before {quiet:.6}, 3 s on {end:.6})");
+            assert!(quiet < 1e-4 && pk > 0.03 && r > 0.005, "world {world}: tap {pk} / {r} over {quiet}");
+            assert!(end < 1e-4, "world {world}: the tap does not die away ({end})");
+        }
+        let mut s = AudioSynth::new();
+        let mut st = sfx_only(0, 80.0);
+        render(&mut s, &st, 1.0);
+        let mut block = [[0.0f32; 2]; 768];
+        let mut worst = 0.0f32;
+        for i in 0..125u32 {
+            st.events[AudioEvent::FlightTap as usize] = (i + 1, 1.0);
+            s.render_stereo(&st, &mut block);
+            assert_clean(&block, "hammered taps");
+            worst = worst.max(s.peak_pre[0]).max(s.peak_pre[1]);
+        }
+        eprintln!("flight taps hammered for 2 s: peak before the limiter {worst:.3}");
+        assert!(worst < 0.5, "hammered taps pile up: {worst}");
+    }
+
+    /// exp/fpv-elytra, the boost loop: silent unless `boosting` (the game sends it only while
+    /// Energy burns), audible and clean while on, brighter at 220 than at 60 m/s, eased out
+    /// with no click in ~0.1 s when it stops (Energy gone, LMB up, landing), silenced by mute
+    #[test]
+    fn flight_boost_loop_only_while_burning() {
+        let mut s = AudioSynth::new();
+        let mut st = sfx_only(1, 150.0);
+        render(&mut s, &st, 1.0);
+        let off = rms(&render(&mut s, &st, 0.5));
+        st.boosting = true;
+        let on_all = render(&mut s, &st, 1.0);
+        assert_clean(&on_all, "boost");
+        let steady = &on_all[24_000..];
+        let on = rms(steady);
+        st.boosting = false;
+        let release = render(&mut s, &st, 0.15);
+        assert_clean(&release, "boost release");
+        let late = rms(&release[4_800..]);
+        let after = render(&mut s, &st, 1.0);
+        let end = rms(&after[after.len() - 9_600..]);
+        eprintln!(
+            "boost loop at 150 m/s: off {off:.6}, on {on:.4} (peak {:.4}), 0.10 s after the stop {late:.5}, 1.15 s after {end:.6}; steps {:.4} steady / {:.4} release",
+            peak(steady),
+            max_step(steady),
+            max_step(&release)
+        );
+        assert!(off < 1e-4 && on > 0.01, "boost {on} over {off}");
+        assert!(max_step(&release) <= max_step(steady) * 1.2, "a click at the stop");
+        assert!(late < on * 0.05 && end < 1e-4, "not faded: {late} / {end}");
+
+        let loop_at = |speed: f32| {
+            let mut s = AudioSynth::new();
+            let mut st = sfx_only(1, speed);
+            st.boosting = true;
+            let out = render(&mut s, &st, 1.5);
+            brightness(&out[24_000..])
+        };
+        let (slow, fast) = (loop_at(60.0), loop_at(220.0));
+        eprintln!("boost brightness: 60 m/s {slow:.3}, 220 m/s {fast:.3}");
+        assert!(fast > slow * 1.15, "no brighter with speed: {slow} -> {fast}");
+
+        st.boosting = true;
+        render(&mut s, &st, 0.5);
+        st.muted = true;
+        let m = render(&mut s, &st, 0.5);
+        assert!(m[m.len() - 4_800..].iter().all(|f| f[0].abs() < 1e-4 && f[1].abs() < 1e-4), "mute did not silence the boost");
     }
 }

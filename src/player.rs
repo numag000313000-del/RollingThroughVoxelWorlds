@@ -100,6 +100,8 @@ pub struct PlayerEvents {
     pub dash: Option<f32>,
     /// Largest contact approach speed (m/s)
     pub impact: f32,
+    /// LMB pressed in flight (the tap's sound; the boost's own plays on `flight.boosting`)
+    pub flight_tap: bool,
 }
 
 /// Per-frame input sampled by the main loop (Update); edges are latched until a fixed step.
@@ -299,10 +301,13 @@ impl Player {
             self.jump_requested = false;
             self.release_boost_requested = false;
             self.body.vel = self.flight.step(self.body.vel, cam_forward, input, &mut self.energy, dt);
+            self.events.flight_tap |= self.flight.tapped;
             self.status = if self.flight.boosting {
                 "BOOST (-ENERGY)"
             } else if self.charge_held {
                 "AIR BRAKE"
+            } else if self.flight.cruising {
+                "CRUISE (NO ENERGY)"
             } else if self.move_held && self.energy <= 0.0 {
                 "NO ENERGY (LAND TO REGEN)"
             } else {
@@ -977,6 +982,44 @@ mod flight_tests {
     }
 
     const LEVEL: Vec3 = Vec3 { x: 0.0, y: 0.0, z: 1.0 };
+
+    /// The tap's sound: one event per LMB press in flight (not while held on, not on the
+    /// ground); the boost's flag only while Energy burns - none once it is gone (the cruise)
+    #[test]
+    fn flight_sound_flags() {
+        let f = plane(0);
+        let mut cs = Vec::new();
+        let mut p = Player::new(Vec3::new(0.0, 80.0, 0.0));
+        p.set_fpv(true);
+        p.flight.deploy();
+        p.body.vel = Vec3::new(0.0, 0.0, 40.0);
+        p.energy = 10.0;
+        let press = ControlInput { move_held: true, move_pressed: true, ..ControlInput::default() };
+        let hold = ControlInput { move_held: true, ..ControlInput::default() };
+        step(&mut p, &f, press, LEVEL, &mut cs);
+        assert!(p.take_events().flight_tap);
+        let mut burning = 0;
+        let mut taps = 0;
+        for _ in 0..120 {
+            step(&mut p, &f, hold, LEVEL, &mut cs);
+            taps += p.take_events().flight_tap as u32;
+            burning += p.flight.boosting as u32;
+        }
+        assert_eq!(taps, 0, "held on: no more taps");
+        // 10 Energy last 0.2 s at 50 / s, after the 0.40 s tap phase
+        assert!(p.energy == 0.0 && (23..=26).contains(&burning), "burning {burning} steps");
+        assert!(p.flight.cruising && !p.flight.boosting && p.status == "CRUISE (NO ENERGY)");
+        // released, pressed again: one more tap
+        step(&mut p, &f, ControlInput::default(), LEVEL, &mut cs);
+        step(&mut p, &f, press, LEVEL, &mut cs);
+        assert!(p.take_events().flight_tap);
+        // on the ground (no flight): LMB rolls, no tap
+        let mut g = Player::new(Vec3::new(0.0, 0.52, 0.0));
+        g.set_fpv(true);
+        idle_for(&mut g, &f, LEVEL, 0.5, &mut cs);
+        step(&mut g, &f, press, LEVEL, &mut cs);
+        assert!(!g.take_events().flight_tap && !g.flight.active);
+    }
 
     /// Space in the air spreads the wings, but not the press that jumped (held on) and not
     /// in the third person; the landing folds them and resets the top speed to 60
