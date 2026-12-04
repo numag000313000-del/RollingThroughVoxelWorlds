@@ -28,10 +28,10 @@ pub const SPEED_PER_ENERGY: f32 = 0.8;
 /// Energy burnt per second by the held boost (the full 200 in 4 s)
 pub const BOOST_ENERGY_RATE: f32 = 50.0;
 /// A press is a tap up to this long (s), a held boost beyond it
-pub const TAP_S: f32 = 0.18;
+pub const TAP_S: f32 = 0.40;
 /// The tap's free pulse: this acceleration along the nose for TAP_S after each press
-/// (+16 m/s), never past the top speed
-pub const TAP_ACCEL: f32 = 90.0;
+/// (+16 m/s a press, as 90 m/s^2 for the earlier 0.18 s gave), never past the top speed
+pub const TAP_ACCEL: f32 = 40.0;
 /// The held boost's acceleration along the nose (m/s^2; its top speed rises 40 m/s per s)
 pub const BOOST_ACCEL: f32 = 60.0;
 /// Share of the weight the wings carry with the nose level, in full from STALL_SPEED (m/s)
@@ -179,7 +179,7 @@ mod tests {
         let idle = FlightInput::default();
         // one press, released at once
         fly(&mut f, &mut v, LEVEL, tap, &mut e, FIXED_DT);
-        fly(&mut f, &mut v, LEVEL, idle, &mut e, 0.3);
+        fly(&mut f, &mut v, LEVEL, idle, &mut e, TAP_S + 0.05);
         assert!(v.z > 33.0 && v.z < 37.5, "one tap: {v:?}");
         assert_eq!(e, 120.0);
         assert!(!f.boosting);
@@ -191,6 +191,35 @@ mod tests {
         assert!(v.length() <= BASE_MAX_SPEED + 0.5 && v.length() > 55.0, "taps: {}", v.length());
         assert_eq!(e, 120.0);
         assert_eq!(f.max_speed, BASE_MAX_SPEED);
+    }
+
+    /// Held 0.35 s (under TAP_S = 0.40) and let go: a tap - no Energy, the top speed stays
+    /// 60. Held on: nothing burnt up to 0.40 s, the boost (Energy, top speed) from then on
+    #[test]
+    fn lmb_held_under_0_4_s_is_still_a_tap() {
+        let mut f = flying();
+        let (mut v, mut e) = (Vec3::new(0.0, 0.0, 30.0), 200.0);
+        let press = FlightInput { boost_pressed: true, boost_held: true, ..Default::default() };
+        let hold = FlightInput { boost_held: true, ..Default::default() };
+        fly(&mut f, &mut v, LEVEL, press, &mut e, FIXED_DT);
+        fly(&mut f, &mut v, LEVEL, hold, &mut e, 0.35 - FIXED_DT);
+        fly(&mut f, &mut v, LEVEL, FlightInput::default(), &mut e, 0.5);
+        assert_eq!(e, 200.0);
+        assert_eq!(f.spent, 0.0);
+        assert_eq!(f.max_speed, BASE_MAX_SPEED);
+        assert!(v.length() > 40.0 && v.length() <= BASE_MAX_SPEED, "a tap's pulse {}", v.length());
+        // pressed again and held: free up to TAP_S
+        fly(&mut f, &mut v, LEVEL, press, &mut e, FIXED_DT);
+        fly(&mut f, &mut v, LEVEL, hold, &mut e, TAP_S - 2.0 * FIXED_DT);
+        assert_eq!(e, 200.0);
+        assert_eq!(f.max_speed, BASE_MAX_SPEED);
+        assert!(!f.boosting);
+        // past it: 50 Energy / s and +0.8 m/s of top speed per Energy
+        fly(&mut f, &mut v, LEVEL, hold, &mut e, 0.1 + 2.0 * FIXED_DT);
+        assert!(f.boosting);
+        let burnt = 200.0 - e;
+        assert!(burnt > 4.0 && burnt < 6.0, "0.1 s past the threshold burnt {burnt}");
+        assert!((f.max_speed - (BASE_MAX_SPEED + SPEED_PER_ENERGY * burnt)).abs() < 1e-3);
     }
 
     /// Held: 50 Energy raise the top speed by 40 m/s, all 200 take it to 220, and it stays

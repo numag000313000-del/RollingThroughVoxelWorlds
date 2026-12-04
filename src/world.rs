@@ -492,6 +492,17 @@ impl Progress {
         SHARDS_PER_WORLD * WORLDS.len()
     }
 
+    /// T: on to the next time of day (the usual eased sky / irradiance / look transition,
+    /// round from the last phase to the first) - once everything is unlocked, or in a
+    /// development build (`dev_build`) at any time. Returns whether it moved.
+    pub fn cycle_time(&self, ws: &mut WorldState, dev_build: bool) -> bool {
+        if !self.fpv_unlocked && !dev_build {
+            return false;
+        }
+        ws.set_phase((ws.phase + 1) % TIME_PHASES.len());
+        true
+    }
+
     /// Development builds (K): every Shard collected, the first person unlocked; the loaded
     /// world's Shards go, its time of day moves to the last phase
     #[cfg(any(dev_tools, test))]
@@ -619,6 +630,54 @@ mod tests {
         fresh.collect_all(&mut ws);
         assert!(fresh.fpv_unlocked && fresh.total() == 12 && ws.collected == SHARDS_PER_WORLD);
         assert!(ws.toast.as_ref().unwrap().text.contains("FIRST PERSON"));
+    }
+
+    /// T: nothing before all twelve Shards are in (a release build), every phase in turn
+    /// after (round and round, through R-free world switches too); a development build
+    /// cycles from the start
+    #[test]
+    fn time_key_unlocks_with_all_shards() {
+        let mut progress = Progress::default();
+        let mut ws = WorldState::load(0, 0.25);
+        progress.restore(&mut ws);
+        let sky = ws.sky;
+        assert!(!progress.cycle_time(&mut ws, false));
+        assert_eq!(ws.phase, 0);
+        assert!(ws.transition.is_none() && close(&ws.sky, &sky));
+        // 11 of 12: still locked
+        progress.taken = [[true; SHARDS_PER_WORLD]; WORLDS.len()];
+        progress.taken[2][3] = false;
+        assert!(!progress.record(&mut ws) && !progress.cycle_time(&mut ws, false));
+        // a development build: T works anyway
+        assert!(progress.cycle_time(&mut ws, true));
+        assert_eq!(ws.phase, 1);
+        // the last Shard: T in a release build too, every phase and round again
+        let mut w3 = WorldState::load(2, 0.25);
+        progress.restore(&mut w3);
+        let p = w3.shards[3].base + Vec3::new(0.0, 1.0, 0.0);
+        assert_eq!(w3.update(p, 0.016), 1);
+        assert!(progress.record(&mut w3) && progress.fpv_unlocked);
+        // (finish the transition the pickup started)
+        w3.update(Vec3::new(0.0, -1e4, 0.0), 10.0);
+        let start = w3.phase;
+        assert_eq!(start, TIME_PHASES.len() - 1);
+        let mut seen = Vec::new();
+        for _ in 0..TIME_PHASES.len() + 1 {
+            assert!(progress.cycle_time(&mut w3, false));
+            assert!(w3.transition.is_some(), "an eased transition");
+            w3.update(Vec3::new(0.0, -1e4, 0.0), 10.0);
+            assert!(w3.transition.is_none());
+            assert!(close(&w3.sky, &SkyState::for_phase(&WORLDS[2], &TIME_PHASES[w3.phase])));
+            assert!((w3.tod_progress() - w3.phase as f32).abs() < 1e-6);
+            seen.push(w3.phase);
+        }
+        assert_eq!(seen, vec![0, 1, 2, 3, 4, 0], "phases in turn");
+        assert!(w3.shards.iter().all(|s| !s.active) && w3.collected == SHARDS_PER_WORLD);
+        // a world switch: that world's own state back, T still on
+        let mut w1 = WorldState::load(0, 0.25);
+        progress.restore(&mut w1);
+        assert_eq!(w1.phase, TIME_PHASES.len() - 1);
+        assert!(progress.cycle_time(&mut w1, false) && w1.phase == 0);
     }
 
     #[test]

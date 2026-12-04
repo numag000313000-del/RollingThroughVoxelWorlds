@@ -402,14 +402,16 @@ fn build_hud(ws: &WorldState, progress: &Progress, player: &Player, w: u32, h: u
         [225, 232, 240],
         0.85,
     );
-    // once all the Shards are in: the first person (and its flight controls in it)
+    // once all the Shards are in: the first person and the time of day (and the flight
+    // controls on a line of their own in the first person)
     if progress.fpv_unlocked {
-        let hint = if player.fpv {
-            "F:FPV OFF  SPACE(AIR):GLIDE  LMB:BOOST (HOLD:ENERGY)  RMB:BRAKE"
-        } else {
-            "F:FPV (FIRST PERSON UNLOCKED)"
-        };
-        t.add(hint, margin_x, margin_y + 2 * lh, Align::Left, [255, 236, 190], 0.85);
+        let gold = [255, 236, 190];
+        let hint = if player.fpv { "F:FPV OFF  T:TIME" } else { "F:FPV  T:TIME" };
+        t.add(hint, margin_x, margin_y + 2 * lh, Align::Left, gold, 0.85);
+        if player.fpv {
+            let flight = "SPACE(AIR):GLIDE  LMB:BOOST (HOLD:ENERGY)  RMB:BRAKE";
+            t.add(flight, margin_x, margin_y + 3 * lh, Align::Left, gold, 0.85);
+        }
     }
 
     // Top-centre toast (only after a pickup)
@@ -595,6 +597,10 @@ fn run() -> Result<()> {
             camera.set_fpv(on, player.body.pos);
             reset_history = true;
         }
+        // T: the next time of day, once all the Shards are in (development builds: always)
+        if frame_input.pressed(b'T' as usize) {
+            progress.cycle_time(&mut ws, cfg!(dev_tools));
+        }
         // development builds: K collects every Shard (the first person unlocked at once)
         #[cfg(dev_tools)]
         if frame_input.pressed(b'K' as usize) {
@@ -610,7 +616,8 @@ fn run() -> Result<()> {
         if frame_input.pressed(b'V' as usize) {
             vsync = !vsync;
         }
-        // Development builds: N / J / L / G / U / T / F7 / F8 (src/dev.rs)
+        // Development builds: N / J / L / G / U / Y / B / H / F7 / F8 (src/dev.rs; T and K
+        // are above)
         #[cfg(dev_tools)]
         {
             if dev.keys(&frame_input, &mut ws, &mut player, &mut camera, &mut probe) {

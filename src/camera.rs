@@ -83,11 +83,14 @@ const FPV_PITCH_LIMIT_DEG: f32 = 85.0;
 /// 60 m/s, 92 at 100, 105 at 220)
 pub const FPV_FOV_MAX: f32 = 108.0;
 const FPV_FOV_SCALE: f32 = 70.0;
-/// Bank of a coordinated turn (atan(speed x yaw rate / g)), clamped here, eased in / out
-pub const BANK_MAX_DEG: f32 = 28.0;
-const BANK_SMOOTH_S: f32 = 0.2;
-/// The yaw rate (deg / s) behind the bank, filtered (raw mouse deltas come in bursts)
-const YAW_RATE_SMOOTH_S: f32 = 0.1;
+/// Bank: a quarter of a coordinated turn's (atan(BANK_GAIN x speed x yaw rate / g)), eased
+/// into BANK_MAX_DEG (tanh, no hard stop), then followed with BANK_SMOOTH_S both ways
+pub const BANK_MAX_DEG: f32 = 18.0;
+const BANK_GAIN: f32 = 0.25;
+const BANK_SMOOTH_S: f32 = 0.35;
+/// The yaw rate (deg / s) behind the bank, filtered (raw mouse deltas come in bursts; a
+/// single flick of the mouse barely tilts the view)
+const YAW_RATE_SMOOTH_S: f32 = 0.2;
 const G: f32 = 9.81;
 
 /// First-person FOV for a speed: no wider than FPV_FOV_MAX at any speed
@@ -100,9 +103,10 @@ pub fn fpv_fov_for_speed(speed: f32) -> f32 {
 }
 
 /// Bank (deg, + = right side down) of a coordinated turn at `yaw_rate` (deg / s, + = right)
-/// and `speed` (m/s), clamped to BANK_MAX_DEG
+/// and `speed` (m/s), within +-BANK_MAX_DEG
 pub fn bank_for_turn(speed: f32, yaw_rate: f32) -> f32 {
-    (speed * yaw_rate.to_radians() / G).atan().to_degrees().clamp(-BANK_MAX_DEG, BANK_MAX_DEG)
+    let bank = (BANK_GAIN * speed * yaw_rate.to_radians() / G).atan().to_degrees();
+    BANK_MAX_DEG * (bank / BANK_MAX_DEG).tanh()
 }
 
 /// The first-person eye for the ball centre `ball`: FPV_EYE_HEIGHT up, or lower (down to the
@@ -1050,32 +1054,49 @@ mod tests {
     /// the ball centre and the pitch stops at the limit
     #[test]
     fn fpv_bank_follows_the_turn_in_flight_only() {
-        assert!((bank_for_turn(220.0, 90.0) - BANK_MAX_DEG).abs() < 1e-4);
-        assert!((bank_for_turn(220.0, -90.0) + BANK_MAX_DEG).abs() < 1e-4);
+        assert!((bank_for_turn(220.0, 90.0) - BANK_MAX_DEG).abs() < 0.05);
+        assert!((bank_for_turn(220.0, -90.0) + BANK_MAX_DEG).abs() < 0.05);
         assert!(bank_for_turn(0.0, 90.0).abs() < 1e-4 && bank_for_turn(220.0, 0.0).abs() < 1e-4);
-        assert!(bank_for_turn(40.0, 5.0) > 0.0 && bank_for_turn(40.0, 5.0) < BANK_MAX_DEG);
+        for (speed, rate) in [(40.0, 5.0), (60.0, 10.0), (220.0, 10.0), (1e4, 1e4)] {
+            let b = bank_for_turn(speed, rate);
+            assert!(b > 0.0 && b <= BANK_MAX_DEG, "{speed} m/s {rate} deg/s: {b}");
+        }
+        // a quarter of the old sensitivity: a gentle turn (60 m/s, 10 deg/s) leans ~12 deg,
+        // not the old clamp (28); the bank grows with the turn
+        let gentle = bank_for_turn(60.0, 10.0);
+        eprintln!("bank: 60 m/s 10 deg/s {gentle:.1}, 40 m/s 5 deg/s {:.1}", bank_for_turn(40.0, 5.0));
+        assert!(gentle > 8.0 && gentle < 14.0 && bank_for_turn(60.0, 20.0) > gentle + 2.0);
 
         let field = Field { terrain: TerrainType::MengerCathedral, iterations: 4, voxel_size: 0.25 };
         let ball = Vec3::new(0.0, 60.0, 0.0); // open air above the Menger roofs
         let dt = 1.0 / 60.0;
         let mut cam = OrbitCamera::new(ball);
         cam.set_fpv(true, ball);
-        // 1 s turning right at 90 deg/s (10 counts a frame), 220 m/s
-        for _ in 0..60 {
+        // a single flick of the mouse (1.5 deg) at 60 m/s: a slight lean, back by itself
+        let mut peak = 0.0f32;
+        cam.update_fpv(&input_mouse(10, 0), ball, 60.0, true, &field, dt);
+        for _ in 0..90 {
+            peak = peak.max(cam.roll_deg);
+            cam.update_fpv(&input_none(), ball, 60.0, true, &field, dt);
+        }
+        eprintln!("one 1.5 deg flick at 60 m/s: peak bank {peak:.2} deg, after 1.5 s {:.2}", cam.roll_deg);
+        assert!(peak > 0.2 && peak < 4.0 && cam.roll_deg < 0.3 * peak, "flick {peak} -> {}", cam.roll_deg);
+        // 2 s turning right at 90 deg/s (10 counts a frame), 220 m/s
+        for _ in 0..120 {
             cam.update_fpv(&input_mouse(10, 0), ball, 220.0, true, &field, dt);
         }
         assert!((cam.roll_deg - BANK_MAX_DEG).abs() < 0.5, "bank {}", cam.roll_deg);
         let right = Vec3::UP.cross(cam.forward).normalize();
         let up = cam.up();
-        assert!((up.dot(right) - cam.roll_deg.to_radians().sin()).abs() < 1e-3 && up.dot(right) > 0.45, "up {up:?} should lean right");
+        assert!((up.dot(right) - cam.roll_deg.to_radians().sin()).abs() < 1e-3 && up.dot(right) > 0.29, "up {up:?} should lean right");
         assert!((up.length() - 1.0).abs() < 1e-4 && up.dot(cam.forward).abs() < 1e-4);
-        // turning left banks the other way (1.5 s: a 56 deg swing)
-        for _ in 0..90 {
+        // turning left banks the other way (2.5 s: a 36 deg swing)
+        for _ in 0..150 {
             cam.update_fpv(&input_mouse(-10, 0), ball, 220.0, true, &field, dt);
         }
         assert!((cam.roll_deg + BANK_MAX_DEG).abs() < 0.5, "left bank {}", cam.roll_deg);
         // the mouse stops: level again
-        for _ in 0..120 {
+        for _ in 0..180 {
             cam.update_fpv(&input_none(), ball, 220.0, true, &field, dt);
         }
         assert!(cam.roll_deg.abs() < 0.5, "unbanked {}", cam.roll_deg);

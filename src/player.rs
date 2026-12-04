@@ -52,6 +52,14 @@ const COAST_STOP_MIN_NORMAL_Y: f32 = 0.985;
 /// coasting resistance on top would park the ball on slopes it should roll down
 const COAST_SLOPE_FADE_NORMAL_Y: f32 = 0.94;
 // エネルギー
+// First person on the ground with LMB and RMB up (looking round): the ball holds still,
+// slopes included - gravity's pull along the ground cancelled, the motion along it damped
+// hard and parked (spin too) once slow. LMB lets go at once; the third person never holds.
+const FPV_HOLD_RAMP_S: f32 = 0.12; // eased in after the release
+const FPV_HOLD_DAMPING: f32 = 3.5; // 1/s
+const FPV_HOLD_DECEL: f32 = 4.0; // m/s^2
+const FPV_HOLD_STOP_SPEED: f32 = 0.6; // m/s
+
 pub const MAX_ENERGY: f32 = 200.0;
 const IDLE_ENERGY_GAIN_RATE: f32 = 25.0;
 const GROUND_ENERGY_GAIN_RATE: f32 = 35.0;
@@ -414,7 +422,11 @@ impl Player {
         } else {
             self.no_input_time += dt;
             if self.is_grounded && !self.charge_held && self.boost_grace_timer <= 0.0 {
-                self.apply_coast(field, dt);
+                if self.fpv {
+                    self.apply_fpv_hold(dt);
+                } else {
+                    self.apply_coast(field, dt);
+                }
             }
         }
 
@@ -521,6 +533,34 @@ impl Player {
         let scale = (speed - drop).max(0.0) / speed;
         self.body.vel = along_n + tangent * scale;
         self.body.ang_vel = self.body.ang_vel * scale;
+    }
+
+    /// First person, on the ground, no LMB / RMB (after a dash's grace): stand still. The
+    /// motion along the ground is damped and parked when slow, then gravity's pull along the
+    /// ground normal is cancelled for the coming step (the contact carries the rest), so the
+    /// ball rests on a slope as on a floor.
+    fn apply_fpv_hold(&mut self, dt: f32) {
+        let ramp = smoothstep01(self.no_input_time / FPV_HOLD_RAMP_S);
+        if ramp <= 0.0 {
+            return;
+        }
+        let n = self.ground_normal;
+        let v = self.body.vel;
+        let along_n = n * v.dot(n);
+        let tangent = v - along_n;
+        let speed = tangent.length();
+        if speed < FPV_HOLD_STOP_SPEED && ramp >= 1.0 {
+            self.body.vel = along_n;
+            self.body.ang_vel = Vec3::ZERO;
+        } else if speed > 0.0 {
+            let drop = (speed * FPV_HOLD_DAMPING + FPV_HOLD_DECEL) * ramp * dt;
+            let scale = (speed - drop).max(0.0) / speed;
+            self.body.vel = along_n + tangent * scale;
+            self.body.ang_vel = self.body.ang_vel * scale;
+        }
+        let g = Vec3::new(0.0, crate::physics::GRAVITY, 0.0);
+        let pull = g - n * g.dot(n);
+        self.body.add_acceleration(pull * -ramp, dt);
     }
 
     /// Macro slope normal under the ball: smooth SDF gradient in the natural worlds,
@@ -849,6 +889,67 @@ mod brake_coast_tests {
         let (slope_dist, slope_dy) = travel(20, true);
         eprintln!("coast 3 s from 3 m/s: flat {flat_dist:.2} m, 20 deg downhill {slope_dist:.2} m (dy {slope_dy:.2})");
         assert!(slope_dist > flat_dist * 2.0 && slope_dy < -1.0, "parked on a 20 deg slope");
+    }
+
+    /// A ball settled on a TestRamp slope (`angle` deg, downhill = -Z), first person or not
+    fn on_ramp(angle: i32, fpv: bool) -> (Player, Field) {
+        let f = Field { terrain: TerrainType::TestRamp, iterations: angle, voxel_size: 0.25 };
+        let above = Vec3::new(0.3, 8.0, 0.1);
+        let (t, _) = f.raycast_voxel(above, Vec3::new(0.0, -1.0, 0.0), 30.0).expect("ramp");
+        let mut p = Player::new(Vec3::new(above.x, above.y - t + 0.52, above.z));
+        p.set_fpv(fpv);
+        (p, f)
+    }
+
+    /// exp/fpv-elytra: first person, hands off, the ball stays put on slopes (and stops when
+    /// let go rolling downhill); LMB rolls it off at once; the third person still rolls down
+    #[test]
+    fn first_person_holds_still_on_slopes() {
+        for angle in [0, 10, 20, 30] {
+            let (mut p, f) = on_ramp(angle, true);
+            run(&mut p, &f, ControlInput::default(), 1.0); // settle
+            let start = p.body.pos;
+            run(&mut p, &f, ControlInput::default(), 5.0);
+            let drift = (p.body.pos - start).length();
+            eprintln!("first person, {angle} deg, hands off 5 s: drift {drift:.4} m, speed {:.4}", p.body.vel.length());
+            assert!(p.is_grounded && drift < 0.02 && p.body.vel.length() < 0.05, "{angle} deg: drift {drift}");
+            assert!(p.body.ang_vel.length() < 1e-3, "{angle} deg: still spinning");
+        }
+        // let go rolling 6 m/s downhill on 20 deg: stops within 2 s, a few metres on
+        let (mut p, f) = on_ramp(20, true);
+        run(&mut p, &f, ControlInput::default(), 1.0);
+        p.body.vel = Vec3::new(0.0, -6.0 * 20f32.to_radians().sin(), -6.0 * 20f32.to_radians().cos());
+        p.body.ang_vel = Vec3::new(-6.0 / p.body.radius, 0.0, 0.0);
+        let start = p.body.pos;
+        run(&mut p, &f, ControlInput::default(), 2.0);
+        let stop_dist = (p.body.pos - start).length();
+        eprintln!("first person, 20 deg, let go at 6 m/s downhill: stopped after {stop_dist:.2} m");
+        assert!(p.body.vel.length() < 0.05 && stop_dist < 6.0, "{stop_dist} m, {:?}", p.body.vel);
+        // LMB: rolls off at once (downhill and uphill alike)
+        for (look, what) in [(Vec3::new(0.0, -0.2, -1.0), "downhill"), (Vec3::new(0.0, -0.2, 1.0), "uphill")] {
+            let (mut p, f) = on_ramp(20, true);
+            run(&mut p, &f, ControlInput::default(), 1.0);
+            let start = p.body.pos;
+            let mut cs = Vec::new();
+            let mv = ControlInput { move_held: true, ..ControlInput::default() };
+            let mut moved_at = None;
+            for i in 0..120 {
+                p.set_input(mv);
+                p.fixed_step(look.normalize(), &f, &mut cs);
+                if moved_at.is_none() && (p.body.pos - start).length() > 0.05 {
+                    moved_at = Some(i);
+                }
+            }
+            let d = (p.body.pos - start).length();
+            eprintln!("first person, 20 deg, LMB {what} 1 s: {d:.2} m (0.05 m after {moved_at:?} steps)");
+            assert!(d > 1.0 && moved_at.is_some_and(|i| i < 24), "{what}: {d} m, {moved_at:?}");
+        }
+        // the third person on the same slope: rolls down as before
+        let (mut p, f) = on_ramp(20, false);
+        run(&mut p, &f, ControlInput::default(), 1.0);
+        let start = p.body.pos;
+        run(&mut p, &f, ControlInput::default(), 3.0);
+        assert!(start.z - p.body.pos.z > 3.0 && p.body.pos.y < start.y - 1.0, "third person parked on 20 deg");
     }
 }
 
