@@ -3601,11 +3601,7 @@ void CSWater(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
     // the floor is the nearest surface to it. At a wall's or an opening's foot a shell hit or a
     // stopped ray takes the faceted normal of the floor beside it, and the water plane under a
     // grazing ray lies far behind the wall it stopped at (in the open beyond): that alone cut
-    // triangles of water into the walls along the waterline. But down a corridor a stopped
-    // grazing ray is nearer a side wall than the floor while it runs along or away from that
-    // wall (SnapToMajorAxis gives it the floor's normal for that), and left dry (fogged over
-    // its short stop only) it drew a dark line under the far vanishing line at a low eye: so a
-    // hit is also taken down where its ray meets the water plane before the nearest wall's plane
+    // triangles of water into the walls along the waterline
     float3 nHit = _WaterNormalIn.Load(int3(id.xy, 0)).xyz;
     [branch]
     if (tEnd < 1e8 && rd.y < -1e-5 && nHit.y > 0.7)
@@ -3616,14 +3612,7 @@ void CSWater(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex)
         [branch]
         if (floorHit && hitH > WATER_Y - WATER_FLOOR_Y)
         {
-            float3 ph = ro + rd * tEnd;
-            float d = WaterMengerSDF(ph);
-            floorHit = hitH < d;
-            [branch]
-            if (!floorHit && d > 0.0)
-            {
-                floorHit = (hitH - (WATER_Y - WATER_FLOOR_Y)) * dot(WaterMengerNormal(ph), rd) > d * rd.y;
-            }
+            floorHit = hitH < WaterMengerSDF(ro + rd * tEnd);
         }
         if (floorHit)
         {
